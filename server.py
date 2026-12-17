@@ -36,32 +36,108 @@ DASHBOARD_DIR = Path(__file__).parent
 PINNED_FILE = DASHBOARD_DIR / "pinned.json"
 RECENT_FILE = DASHBOARD_DIR / "recent.json"
 MAX_RECENT = 20
-# Dock / non-login launches often have no PATH entry for `cursor`.
-_CURSOR_CMD_CACHE = None
+# Dock / non-login launches often have no PATH entry for editor CLIs.
+_EDITOR_CMD_CACHE = {}
+
+EDITORS = {
+    'antigravity': {
+        'label': 'Antigravity IDE',
+        'env': 'ANTIGRAVITY_CMD',
+        'app': 'Antigravity IDE',
+        'scheme': 'antigravity-ide',
+        'candidates': [
+            '/usr/local/bin/antigravity-ide',
+            '/opt/homebrew/bin/antigravity-ide',
+            str(Path.home() / '.local/bin/antigravity-ide'),
+            '/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide',
+        ],
+        'which': 'antigravity-ide',
+    },
+    'cursor': {
+        'label': 'Cursor',
+        'env': 'CURSOR_CMD',
+        'app': 'Cursor',
+        'scheme': 'cursor',
+        'candidates': [
+            '/usr/local/bin/cursor',
+            '/opt/homebrew/bin/cursor',
+            str(Path.home() / '.local/bin/cursor'),
+            '/Applications/Cursor.app/Contents/Resources/app/bin/cursor',
+        ],
+        'which': 'cursor',
+    },
+}
 
 
-def resolve_cursor_cmd():
-    """Return an executable Cursor CLI path, or None if none is installed."""
-    global _CURSOR_CMD_CACHE
-    if _CURSOR_CMD_CACHE:
-        return _CURSOR_CMD_CACHE
-    candidates = [
-        os.environ.get('CURSOR_CMD'),
-        '/usr/local/bin/cursor',
-        '/opt/homebrew/bin/cursor',
-        str(Path.home() / '.local/bin/cursor'),
-        '/Applications/Cursor.app/Contents/Resources/app/bin/cursor',
-        shutil.which('cursor'),
-    ]
+def normalize_editor(editor):
+    """Normalize an editor query parameter to a supported key ('antigravity' or 'cursor')."""
+    raw = (editor or '').strip().lower()
+    if raw in ('antigravity', 'antigravity-ide', 'agy'):
+        return 'antigravity'
+    if raw == 'cursor':
+        return 'cursor'
+    return default_editor()
+
+
+def resolve_editor_cmd(editor='antigravity'):
+    """Return an executable CLI path for the given editor, or None if not installed."""
+    key = 'cursor' if (editor or '').strip().lower() == 'cursor' else 'antigravity'
+    if key in _EDITOR_CMD_CACHE:
+        return _EDITOR_CMD_CACHE[key]
+    spec = EDITORS[key]
+    candidates = [os.environ.get(spec['env'])] + list(spec['candidates']) + [shutil.which(spec['which'])]
     seen = set()
     for candidate in candidates:
         if not candidate or candidate in seen:
             continue
         seen.add(candidate)
         if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
-            _CURSOR_CMD_CACHE = candidate
+            _EDITOR_CMD_CACHE[key] = candidate
             return candidate
+    _EDITOR_CMD_CACHE[key] = None
     return None
+
+
+def resolve_cursor_cmd():
+    """Return an executable Cursor CLI path, or None if none is installed."""
+    return resolve_editor_cmd('cursor')
+
+
+def is_editor_installed(editor):
+    """True if the editor CLI or macOS .app bundle is available."""
+    key = 'cursor' if (editor or '').strip().lower() == 'cursor' else 'antigravity'
+    if resolve_editor_cmd(key):
+        return True
+    if sys.platform == 'darwin':
+        app_path = f"/Applications/{EDITORS[key]['app']}.app"
+        return os.path.isdir(app_path)
+    return False
+
+
+def default_editor():
+    """Prefer Antigravity IDE when installed (or CL_EDITOR env override), else Cursor."""
+    env_pref = (os.environ.get('CL_EDITOR') or '').strip().lower()
+    if env_pref in ('antigravity', 'antigravity-ide', 'agy'):
+        return 'antigravity'
+    if env_pref == 'cursor':
+        return 'cursor'
+    if is_editor_installed('antigravity'):
+        return 'antigravity'
+    return 'cursor'
+
+
+def editors_info():
+    """Return installed status and metadata for supported editors."""
+    return {
+        key: {
+            'id': key,
+            'label': spec['label'],
+            'scheme': spec['scheme'],
+            'installed': is_editor_installed(key),
+            'cmd': resolve_editor_cmd(key),
+        }
+        for key, spec in EDITORS.items()
+    }
 
 class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
     """Custom handler that can open Cursor in new windows."""
@@ -73,19 +149,35 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
         parsed = urllib.parse.urlparse(self.path)
         query = urllib.parse.parse_qs(parsed.query)
         
-        # Handle open-in-cursor requests
-        if parsed.path == '/open-in-cursor':
+        # Report available editors and default
+        if parsed.path == '/editors':
+            self.send_json_response(200, {
+                "status": "ok",
+                "default": default_editor(),
+                "editors": editors_info(),
+            })
+            return
+
+        # Handle open-in-editor and legacy open-in-cursor requests
+        if parsed.path in ('/open-in-editor', '/open-in-cursor'):
             path = query.get('path', [''])[0]
             new_window = query.get('new', ['true'])[0] != 'false'
-            
+            editor_param = query.get('editor', [''])[0]
+            if not editor_param:
+                editor = 'cursor' if parsed.path == '/open-in-cursor' else default_editor()
+            else:
+                editor = normalize_editor(editor_param)
+            label = EDITORS[editor]['label']
+
             if path and os.path.exists(path):
-                if self.open_cursor(path, new_window):
+                if self.open_editor(path, editor=editor, new_window=new_window):
                     self.add_to_recent(path)
-                    self.send_json_response(200, {"status": "ok"})
+                    self.send_json_response(200, {"status": "ok", "editor": editor, "label": label})
                 else:
                     self.send_json_response(500, {
                         "status": "error",
-                        "message": "Could not open Cursor. Is Cursor.app installed?",
+                        "editor": editor,
+                        "message": f"Could not open {label}. Is {EDITORS[editor]['app']}.app installed?",
                     })
             else:
                 self.send_json_response(400, {"status": "error", "message": "Invalid path"})
@@ -128,21 +220,23 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json_response(400, {"status": "error", "message": "No path provided"})
             return
 
-        # Open the Cursor window AND launch the app together
+        # Open the editor window AND launch the app together
         if parsed.path == '/open-both':
             path = query.get('path', [''])[0]
             new_window = query.get('new', ['true'])[0] != 'false'
+            editor = normalize_editor(query.get('editor', [''])[0])
+            label = EDITORS[editor]['label']
             if path and os.path.exists(path):
-                self.open_cursor(path, new_window)
+                self.open_editor(path, editor=editor, new_window=new_window)
                 self.add_to_recent(path)
                 info = server_launcher.start_server(path)
                 if info.get('available'):
-                    print(f"🚀 Opened Cursor + launched app: {info.get('url')}")
+                    print(f"🚀 Opened {label} + launched app: {info.get('url')}")
                     self.open_in_chrome(info.get('url'), info.get('port'))
-                    self.send_json_response(200, {"status": "ok", **info})
+                    self.send_json_response(200, {"status": "ok", "editor": editor, "label": label, **info})
                 else:
-                    # Cursor still opened; just no server to run
-                    self.send_json_response(200, {"status": "ok", "cursor_only": True, **info})
+                    # Editor still opened; just no server to run
+                    self.send_json_response(200, {"status": "ok", "editor": editor, "label": label, "cursor_only": True, "editor_only": True, **info})
             else:
                 self.send_json_response(400, {"status": "error", "message": "Invalid path"})
             return
@@ -165,14 +259,15 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json_response(400, {"status": "error", "message": "Invalid path"})
             return
 
-        # Open a file inside a project in Cursor (README / .md / source)
+        # Open a file inside a project in the selected editor (README / .md / source)
         if parsed.path == '/open-file':
             path = query.get('path', [''])[0]
             fname = query.get('file', [''])[0]
+            editor = normalize_editor(query.get('editor', [''])[0])
             target = self.resolve_project_file(path, fname)
             if target:
-                self.open_cursor(target, new_window=True)
-                self.send_json_response(200, {"status": "ok", "file": target})
+                self.open_editor(target, editor=editor, new_window=True)
+                self.send_json_response(200, {"status": "ok", "file": target, "editor": editor})
             else:
                 self.send_json_response(404, {"status": "error", "message": f"Not found: {fname}"})
             return
@@ -218,18 +313,20 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
                 self.send_json_response(404, {"status": "error", "message": "No screenshot"})
             return
 
-        # Clone a GitHub repo into ~/<name> and open it in a new Cursor window
+        # Clone a GitHub repo into ~/<name> and open it in a new editor window
         if parsed.path == '/clone-repo':
             url = query.get('url', [''])[0]
             name = query.get('name', [''])[0]
             setup = query.get('setup', ['0'])[0] == '1'
-            self.send_json_response(200, self.clone_repo(url, name, setup=setup))
+            editor = normalize_editor(query.get('editor', [''])[0])
+            self.send_json_response(200, self.clone_repo(url, name, setup=setup, editor=editor))
             return
 
-        # Create a new empty project folder in ~ and open it in Cursor
+        # Create a new empty project folder in ~ and open it in the selected editor
         if parsed.path == '/new-project':
             name = query.get('name', [''])[0]
-            self.send_json_response(200, self.new_project(name))
+            editor = normalize_editor(query.get('editor', [''])[0])
+            self.send_json_response(200, self.new_project(name, editor=editor))
             return
 
         # Preview recommended publish defaults (gir-style, no AI)
@@ -394,34 +491,40 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
         with open(RECENT_FILE, 'w') as f:
             json.dump(recent, f, indent=2)
     
-    def open_cursor(self, path, new_window=True):
-        """Open a project in a new Cursor window. Never reuse the current one.
+    def open_editor(self, path, editor=None, new_window=True):
+        """Open a project or file in a new editor window. Never reuse the current one.
 
         Reusing the last window (`-r`) replaces the workspace that is running
         this launcher and kills its server, so we always force `-n`.
         """
-        cmd = resolve_cursor_cmd()
+        key = normalize_editor(editor)
+        spec = EDITORS[key]
+        label = spec['label']
+        cmd = resolve_editor_cmd(key)
         try:
             if cmd:
                 subprocess.Popen([cmd, '-n', path],
-                               stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL)
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
             elif sys.platform == 'darwin':
-                subprocess.Popen(['open', '-n', '-a', 'Cursor', '--args', path],
-                               stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL)
+                subprocess.Popen(['open', '-n', '-a', spec['app'], '--args', path],
+                                 stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
             else:
-                print("❌ Error: Cursor CLI not found. Install the `cursor` shell command.")
+                print(f"❌ Error: {label} CLI not found.")
                 return False
-            print(f"✅ Opened in Cursor (new window): {path}")
+            print(f"✅ Opened in {label} (new window): {path}")
             return True
         except FileNotFoundError:
-            print("❌ Error: Cursor command not found.")
-            print("   Install Cursor.app, or run: Command Palette → 'Shell Command: Install cursor command'")
+            print(f"❌ Error: {label} command not found.")
             return False
         except Exception as e:
-            print(f"❌ Error opening Cursor: {e}")
+            print(f"❌ Error opening {label}: {e}")
             return False
+
+    def open_cursor(self, path, new_window=True):
+        """Open a project in a new Cursor window (legacy wrapper)."""
+        return self.open_editor(path, editor='cursor', new_window=new_window)
     
     def regenerate_dashboard(self):
         """Re-run generate_dashboard.py synchronously so dashboard.html reflects
@@ -717,8 +820,8 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
             return None
         return os.path.join(os.path.expanduser('~'), name)
 
-    def clone_repo(self, url, name, setup=False):
-        """git clone a repo into ~/<name> and open it in a new Cursor window.
+    def clone_repo(self, url, name, setup=False, editor=None):
+        """git clone a repo into ~/<name> and open it in a new editor window.
 
         If setup=True, also auto-generate catalogue.json + screenshot.png in the
         fresh local clone (not committed/pushed — that's left to the user)."""
@@ -750,27 +853,31 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
             except Exception as e:
                 setup_result = f"setup error: {e}"
 
+        key = normalize_editor(editor)
+        label = EDITORS[key]['label']
         self.add_to_recent(target)
-        self.open_cursor(target, new_window=True)
-        msg = "Folder already existed; opened in Cursor" if existed else "Cloned and opened in Cursor"
+        self.open_editor(target, editor=key, new_window=True)
+        msg = f"Folder already existed; opened in {label}" if existed else f"Cloned and opened in {label}"
         if setup_result:
             msg += f" — generated {setup_result}"
-        return {"status": "ok", "path": target, "message": msg}
+        return {"status": "ok", "path": target, "editor": key, "message": msg}
 
-    def new_project(self, name):
-        """Create an empty folder in ~ and open it in a new Cursor window."""
+    def new_project(self, name, editor=None):
+        """Create an empty folder in ~ and open it in a new editor window."""
         target = self._safe_home_target(name)
         if not target:
             return {"status": "error", "message": "Invalid project name"}
+        key = normalize_editor(editor)
+        label = EDITORS[key]['label']
         if os.path.exists(target):
-            self.open_cursor(target, new_window=True)
-            return {"status": "ok", "path": target, "message": "Folder already exists; opened in Cursor"}
+            self.open_editor(target, editor=key, new_window=True)
+            return {"status": "ok", "path": target, "editor": key, "message": f"Folder already exists; opened in {label}"}
         try:
             os.makedirs(target)
             self.add_to_recent(target)
-            self.open_cursor(target, new_window=True)
+            self.open_editor(target, editor=key, new_window=True)
             print(f"🆕 Created project {target}")
-            return {"status": "ok", "path": target}
+            return {"status": "ok", "path": target, "editor": key, "message": f"Created {target} — opening in {label}"}
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
@@ -943,7 +1050,7 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
         try:
             message = format % args if args else format
             if any(ep in str(message) for ep in
-                   ('/open-in-cursor', '/launch-app', '/stop-app', '/open-both',
+                   ('/editors', '/open-in-editor', '/open-in-cursor', '/launch-app', '/stop-app', '/open-both',
                     '/app-status', '/status', '/ports', '/suggest-port',
                     '/project-info', '/open-file', '/capture-screenshot',
                     '/screenshot-file', '/save-catalogue', '/save-repo-groups', '/shutdown',
@@ -1009,7 +1116,8 @@ def main():
                 print(f"   Open manually: {url}")
         
         print(f"\n💡 Tips:")
-        print(f"   • Click a project to open it in a new Cursor window")
+        print(f"   • Click a project to open it in a new {EDITORS[default_editor()]['label']} window")
+        print(f"   • Switch between Antigravity IDE and Cursor from the dashboard header")
         print(f"   • Press Ctrl+C to stop the server")
         print()
         

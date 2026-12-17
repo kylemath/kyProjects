@@ -8,12 +8,17 @@
 
 const vscode = require('vscode');
 const fs = require('fs');
+const os = require('os');
+const http = require('http');
 const path = require('path');
 const cp = require('child_process');
 
 let statusBarItem;
+let dashboardBarItem;
 let runTerminal = null;
 let runningInfo = null;
+const DASHBOARD_PORT = 8847;
+const DASHBOARD_URL = `http://localhost:${DASHBOARD_PORT}/`;
 
 // --------------------------------------------------------------------------- //
 // catalogue.json + auto-detection (JS port of server_launcher.py)
@@ -244,13 +249,99 @@ function stopServer() {
   vscode.window.showInformationMessage('Project Launcher: stopped dev server.');
 }
 
+function findLauncherDir() {
+  const candidates = [];
+  try {
+    const pointer = path.join(os.homedir(), '.cursor-launcher-dir');
+    if (fs.existsSync(pointer)) {
+      const p = fs.readFileSync(pointer, 'utf8').trim();
+      if (p) candidates.push(p);
+    }
+  } catch (e) {
+    /* ignore */
+  }
+  candidates.push(
+    path.join(os.homedir(), 'cursor-launcher'),
+    path.join(os.homedir(), 'Coding', 'TOOLS', 'cursor-launcher'),
+    path.join(os.homedir(), 'Coding', 'cursor-launcher')
+  );
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'server.py'))) return dir;
+  }
+  return null;
+}
+
+function isDashboardUp(cb) {
+  const req = http.get({ host: '127.0.0.1', port: DASHBOARD_PORT, path: '/editors', timeout: 800 }, (res) => {
+    res.resume();
+    cb(res.statusCode >= 200 && res.statusCode < 500);
+  });
+  req.on('error', () => cb(false));
+  req.on('timeout', () => { req.destroy(); cb(false); });
+}
+
+function openDashboard() {
+  isDashboardUp((up) => {
+    if (up) {
+      openInChrome(DASHBOARD_URL);
+      return;
+    }
+    const dir = findLauncherDir();
+    if (!dir) {
+      vscode.window.showWarningMessage(
+        'Project Launcher: could not locate cursor-launcher (expected ~/cursor-launcher/server.py).'
+      );
+      return;
+    }
+    const child = cp.spawn('python3', ['server.py'], {
+      cwd: dir,
+      env: Object.assign({}, process.env, { CL_NO_BROWSER: '1' }),
+      detached: true,
+      stdio: 'ignore',
+    });
+    child.unref();
+    vscode.window.showInformationMessage('Project Launcher: starting dashboard server…');
+    let attempts = 0;
+    const poll = setInterval(() => {
+      attempts += 1;
+      isDashboardUp((ready) => {
+        if (ready) {
+          clearInterval(poll);
+          openInChrome(DASHBOARD_URL);
+        } else if (attempts >= 25) {
+          clearInterval(poll);
+          openInChrome(DASHBOARD_URL);
+        }
+      });
+    }, 500);
+  });
+}
+
+function updateDashboardButton() {
+  if (!dashboardBarItem) return;
+  const cfg = vscode.workspace.getConfiguration('projectLauncher');
+  if (cfg.get('showDashboardButton', true)) {
+    dashboardBarItem.text = '$(folder-library) Projects';
+    dashboardBarItem.tooltip = 'Open Project Launcher dashboard (http://localhost:8847)';
+    dashboardBarItem.command = 'projectLauncher.openDashboard';
+    dashboardBarItem.show();
+  } else {
+    dashboardBarItem.hide();
+  }
+}
+
 function activate(context) {
   statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
-  context.subscriptions.push(statusBarItem);
+  dashboardBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 99);
+  context.subscriptions.push(statusBarItem, dashboardBarItem);
   context.subscriptions.push(
     vscode.commands.registerCommand('projectLauncher.runServer', runServer),
     vscode.commands.registerCommand('projectLauncher.stopServer', stopServer),
+    vscode.commands.registerCommand('projectLauncher.openDashboard', openDashboard),
     vscode.workspace.onDidChangeWorkspaceFolders(updateStatusBar),
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('projectLauncher.showDashboardButton')) updateDashboardButton();
+    }),
     vscode.window.onDidCloseTerminal((t) => {
       if (t === runTerminal) {
         runTerminal = null;
@@ -260,6 +351,7 @@ function activate(context) {
     })
   );
   updateStatusBar();
+  updateDashboardButton();
 }
 
 function deactivate() {

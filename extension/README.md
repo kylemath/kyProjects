@@ -1,4 +1,4 @@
-# Project Server Launcher (Cursor / VS Code extension)
+# Project Server Launcher (Antigravity IDE / Cursor / VS Code extension)
 
 In-editor companion to the dashboard in this repo. Adds a one-click **Run
 server** button to the status bar that launches the current project's dev
@@ -13,6 +13,9 @@ server (HTML / Python / Node) and opens a preview. Shares the same
   and open a preview.
 - The button turns into `$(debug-stop) Stop :PORT`; click it (or
   `Cmd+Alt+Shift+R`) to stop.
+- A `$(folder-library) Projects` button (and Command Palette action **Project
+  Launcher: Open Dashboard**) starts the dashboard server if needed and opens
+  `http://localhost:8847`.
 
 ## How the server is determined
 
@@ -49,7 +52,9 @@ The target port is freed before launch so a stale server doesn't block startup.
 - `projectLauncher.openPreview` (default `true`): open a preview after launching.
 - `projectLauncher.previewTarget` (default `chrome`): where to open the preview —
   `chrome` (Google Chrome, falls back to default browser), `simpleBrowser`
-  (Cursor's in-editor browser), or `default` (system default browser).
+  (the editor's in-editor browser), or `default` (system default browser).
+- `projectLauncher.showDashboardButton` (default `true`): show the `Projects`
+  dashboard button in the status bar.
 
 ## Install (local)
 
@@ -57,7 +62,14 @@ From this directory:
 
 ```bash
 npx @vscode/vsce package
-cursor --install-extension cursor-server-launcher-0.2.0.vsix
+
+# Install in Antigravity IDE
+"/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide" \
+  --install-extension cursor-server-launcher-0.3.0.vsix
+
+# Install in Cursor
+cursor --install-extension cursor-server-launcher-0.3.0.vsix
 ```
 
-For development you can instead symlink this folder into `~/.cursor/extensions/`.
+For development you can instead symlink this folder into
+`~/.antigravity-ide/extensions/` or `~/.cursor/extensions/`.

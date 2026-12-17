@@ -1,6 +1,6 @@
 # Quick start
 
-macOS, Python 3, and [Cursor](https://cursor.com) with its shell command installed (`Cursor` → **Install 'cursor' command in PATH**). The GitHub CLI (`gh`) is optional until you want private repos and clone-from-dashboard.
+macOS, Python 3, and **Antigravity IDE** (or [Cursor](https://cursor.com)). The GitHub CLI (`gh`) is optional until you want private repos and clone-from-dashboard.
 
 ## 1. Put it here
 
@@ -74,12 +74,15 @@ alias projects='cd ~/Coding/TOOLS/cursor-launcher && python3 server.py'
 
 **Cursor CLI** must be at `/usr/local/bin/cursor` for Dock-app launches. If `cursor` works in a terminal but not from the app, install the command from Cursor's palette and confirm that path.
 
-**In-editor Run button** (status-bar **▶ Run :PORT**, `Cmd+Alt+R`):
+**In-editor Run button** (status-bar **▶ Run :PORT**, `Cmd+Alt+R`, plus **Projects** dashboard button):
 
 ```bash
 cd ~/Coding/TOOLS/cursor-launcher/extension
 npx @vscode/vsce package
-cursor --install-extension cursor-server-launcher-0.2.0.vsix
+"/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide" \
+  --install-extension cursor-server-launcher-0.3.0.vsix
+# Or for Cursor:
+cursor --install-extension cursor-server-launcher-0.3.0.vsix
 ```
 
 ## Troubleshooting

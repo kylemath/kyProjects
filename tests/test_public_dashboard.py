@@ -42,6 +42,18 @@ class PublicProjectsTest(unittest.TestCase):
         self.assertEqual(projects[0]["homepage"], "https://demo.example")
         self.assertEqual(projects[0]["html_url"], "https://github.com/kylemath/pub")
 
+    def test_hides_psych302_class_copies(self):
+        self.assertTrue(gr.name_is_hidden("psych302-305-ava-nice"))
+        self.assertTrue(gr.name_is_hidden("kylemath/Psych302-305-KyleMathewson"))
+        self.assertFalse(gr.name_is_hidden("psych275-textbook"))
+        cache = {
+            "kylemath/psych302-305-ava-nice": _entry("psych302-305-ava-nice", private=True),
+            "kylemath/Psych302-305-KyleMathewson": _entry("Psych302-305-KyleMathewson"),
+            "kylemath/psych275-textbook": _entry("psych275-textbook"),
+        }
+        projects = gr._projects_from_entries(cache, local_remotes=set(), include_forks=True)
+        self.assertEqual([p["id"] for p in projects], ["psych275-textbook"])
+
     def test_cache_from_repos_json_skips_private(self):
         cache = {
             "kylemath/ok": _entry("ok"),

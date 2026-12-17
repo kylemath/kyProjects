@@ -1,8 +1,9 @@
-# Cursor Project Launcher
+# Project Launcher (Antigravity IDE & Cursor)
 
 A local dashboard for coding projects. It scans `~/Coding` and `~`, shows each
-folder as a card, and lets you **open it in Cursor and launch its dev server in
-one click** — plus git status, ports, and GitHub repos that are not cloned yet.
+folder as a card, and lets you **open it in Antigravity IDE or Cursor and launch
+its dev server in one click** — plus git status, ports, and GitHub repos that
+are not cloned yet.
 
 Runs on **http://localhost:8847**. First run or a second machine: **[QUICKSTART.md](QUICKSTART.md)**.
 
@@ -19,8 +20,8 @@ or `lsof -ti :8847 | xargs kill`.
 
 | You want to… | Do this |
 |---|---|
-| Reopen a project | Click a card (current Cursor window) |
-| Open in a separate window | **⌘ / Ctrl / Shift+click** a card |
+| Reopen a project | Click a card (opens a new window in your selected IDE: **Antigravity IDE** or **Cursor**) |
+| Switch default IDE | **⚡ Antigravity / Cursor** toggle in the header (persisted in browser) |
 | Run a project's web app | **▶ Run** — starts the server, opens Chrome |
 | Code and the running app together | **🚀 Both** |
 | See what changed recently | **Feed** view |
@@ -56,6 +57,7 @@ Discovery is **this machine's folders first**, then GitHub fills gaps.
 | `~/Coding/RESEARCH`, `TEACHING`, `TOOLS`, `PUZZLES`, `HARDWARE` | that name |
 | Other first-level folders under `~/Coding` | **OTHER** |
 | Top-level folders in `~` (minus system/cloud dirs) | **HOME** |
+| Project-like worktrees/scratch dirs in `~/.claude`, `<project>/.claude/worktrees`, `~/.cursor/worktrees`, `~/.gemini/antigravity/{worktrees,scratch,playground}`, `~/.codex` | **AGENTS** |
 
 A git repo is one card. A folder that is **not** a repo, but contains repos
 (for example `~/Teaching`), is not a card — each repo inside it is, with its
@@ -68,7 +70,8 @@ that folder category. It is not shown again under GitHub. Local-only folders
 (no remote, or not a git repo) stay local, marked **⊘ local** or a file count.
 
 Repos on GitHub that are **not** cloned here appear as dashed **☁ GitHub**
-cards (after `gh auth login` and **↻ GitHub**). **💻 Local** is every folder
+cards (after `gh auth login` and **↻ GitHub**). Names starting with
+`psych302-305-` are left off the launcher (class copies). **💻 Local** is every folder
 on this disk, including ones that already have a remote. **☁ GitHub** is only
 the uncloned ones.
 
@@ -97,7 +100,7 @@ live **running** state. **🔌 Ports** lists every port, who uses it, and Stop.
 
 ## Manage a project (⚙ on any local card)
 
-- **Open**: Cursor, the README, any `.md`, or the running page.
+- **Open**: Antigravity IDE, Cursor, the README, any `.md`, or the running page.
 - **🚀 Publish with defaults**: git repo if needed, `catalogue.json`,
   screenshot, GitHub repo (public/private), optional Pages. Static sites
   default to public + Pages; backends default to private. Toggle before
@@ -171,16 +174,23 @@ launcher adds an optional `server` block:
 
 ## In-editor Run button
 
-`extension/` is a Cursor / VS Code extension that adds **▶ Run :PORT** to the
-status bar (`Cmd+Alt+R` / `Cmd+Alt+Shift+R` to stop). It reads the same
-`catalogue.json` `server` block as the dashboard (or auto-detects). Details
-and settings: [extension/README.md](extension/README.md).
+`extension/` is an Antigravity IDE / Cursor / VS Code extension that adds
+**▶ Run :PORT** (`Cmd+Alt+R` / `Cmd+Alt+Shift+R` to stop) and **Projects**
+(opens the dashboard) to the status bar. It reads the same `catalogue.json`
+`server` block as the dashboard (or auto-detects). Details and settings:
+[extension/README.md](extension/README.md).
 
 ```bash
 cd extension
 npx @vscode/vsce package
-cursor --install-extension cursor-server-launcher-0.2.0.vsix
+
+# Antigravity IDE
+"/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide" \
+  --install-extension cursor-server-launcher-0.3.0.vsix
+
+# Cursor
+cursor --install-extension cursor-server-launcher-0.3.0.vsix
 ```
 
-For development, symlink `extension/` into `~/.cursor/extensions/` instead of
-repackaging.
+For development, symlink `extension/` into `~/.antigravity-ide/extensions/` or
+`~/.cursor/extensions/` instead of repackaging.

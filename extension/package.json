@@ -2,7 +2,7 @@
   "name": "cursor-server-launcher",
   "displayName": "Project Server Launcher",
   "description": "One-click status-bar button to launch the current project's dev server (HTML / Python / Node), driven by catalogue.json or auto-detection.",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "publisher": "kylemath",
   "engines": {
     "vscode": "^1.75.0"
@@ -33,6 +33,12 @@
         "title": "Project Launcher: Stop Dev Server",
         "category": "Project Launcher",
         "icon": "$(debug-stop)"
+      },
+      {
+        "command": "projectLauncher.openDashboard",
+        "title": "Project Launcher: Open Dashboard",
+        "category": "Project Launcher",
+        "icon": "$(folder-library)"
       }
     ],
     "keybindings": [
@@ -64,11 +70,16 @@
           "enum": ["chrome", "simpleBrowser", "default"],
           "enumDescriptions": [
             "Open in Google Chrome (falls back to default browser)",
-            "Open in Cursor's built-in Simple Browser inside the editor",
+            "Open in the editor's built-in Simple Browser",
             "Open in the system default browser"
           ],
           "default": "chrome",
           "description": "Where to open the preview after launching the server."
+        },
+        "projectLauncher.showDashboardButton": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show a compact Projects button in the status bar to open the Project Launcher dashboard."
         }
       }
     }

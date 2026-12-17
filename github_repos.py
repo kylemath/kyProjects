@@ -34,6 +34,8 @@ BASE_DIR = Path(__file__).resolve().parent
 CACHE_FILE = BASE_DIR / "github_cache.json"
 ASSETS_DIR = BASE_DIR / "gh_assets"
 GH_USER = "kylemath"
+# Class copies (psych302-305-<student>) never become launcher cards.
+HIDDEN_NAME_PREFIXES = ("psych302-305-",)
 REPOS_FILE = BASE_DIR / "repos.json"
 REPOS_LOCAL_FILE = BASE_DIR / "repos.local.json"
 
@@ -341,6 +343,14 @@ def cache_from_repos_json() -> Dict:
     return new
 
 
+def name_is_hidden(name: str) -> bool:
+    """True for repo names the launcher should not show."""
+    raw = (name or "").strip().lower()
+    if "/" in raw:
+        raw = raw.rsplit("/", 1)[-1]
+    return any(raw.startswith(prefix) for prefix in HIDDEN_NAME_PREFIXES)
+
+
 def _projects_from_entries(cache: Dict,
                            local_remotes: Optional[Set[str]] = None,
                            include_forks: bool = False,
@@ -354,6 +364,8 @@ def _projects_from_entries(cache: Dict,
         if only_public and e.get("private"):
             continue
         if not include_forks and e.get("fork"):
+            continue
+        if name_is_hidden(e.get("name") or full):
             continue
         if full.lower() in local_remotes:
             continue

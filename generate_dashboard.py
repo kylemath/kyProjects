@@ -8,6 +8,7 @@ with clickable cards that open projects in Cursor.
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import html
 import urllib.request
@@ -36,6 +37,9 @@ PUBLIC_OUTPUT_FILE = Path(__file__).parent / "dashboard_public.html"
 PUBLIC_MODE = False
 PINNED_FILE = Path(__file__).parent / "pinned.json"
 CURSOR_STORAGE = Path.home() / "Library/Application Support/Cursor/User/globalStorage/storage.json"
+CURSOR_STATE_DB = Path.home() / "Library/Application Support/Cursor/User/globalStorage/state.vscdb"
+ANTIGRAVITY_STORAGE = Path.home() / "Library/Application Support/Antigravity IDE/User/globalStorage/storage.json"
+ANTIGRAVITY_STATE_DB = Path.home() / "Library/Application Support/Antigravity IDE/User/globalStorage/state.vscdb"
 CATALOGUE_FILE = "catalogue.json"
 SCREENSHOT_FILE = "screenshot.png"
 GROUPS_FILE = Path(__file__).parent / "repo_groups.json"
@@ -46,12 +50,55 @@ REPOS_LOCAL_FILE = Path(__file__).parent / "repos.local.json"
 # Main categories (subdirectories to scan recursively)
 MAIN_CATEGORIES = ["RESEARCH", "TEACHING", "TOOLS", "PUZZLES", "HARDWARE"]
 
+# Agent workspace roots scanned locally (never in --public mode) so worktrees
+# and scratch projects created by Claude, Cursor, Antigravity, and Codex appear
+# alongside regular projects.
+CLAUDE_DIR = Path.home() / ".claude"
+CLAUDE_WORKTREES_DIR = CLAUDE_DIR / "worktrees"
+CLAUDE_SCRATCH_DIR = Path.home() / "Library/Application Support/Claude/scratch-workspaces"
+CURSOR_WORKTREES_DIR = Path.home() / ".cursor/worktrees"
+ANTIGRAVITY_AGENT_DIRS = [
+    ("antigravity-worktree", Path.home() / ".gemini/antigravity/worktrees", 2),
+    ("antigravity-scratch", Path.home() / ".gemini/antigravity/scratch", 2),
+    ("antigravity-playground", Path.home() / ".gemini/antigravity/playground", 2),
+]
+CODEX_DIR = Path.home() / ".codex"
+CODEX_AGENT_DIRS = [
+    ("codex-worktree", CODEX_DIR / "worktrees", 2),
+    ("codex-project", CODEX_DIR / "projects", 2),
+]
+CLAUDE_INTERNAL_DIRS = {
+    'backups', 'bridge-spawn', 'cache', 'debug', 'downloads', 'file-history',
+    'ide', 'plans', 'plugins', 'projects', 'session-env', 'sessions',
+    'shell-snapshots', 'skills', 'spares', 'state', 'statsig', 'telemetry',
+    'todos', 'uploads', 'worktrees',
+}
+CODEX_INTERNAL_DIRS = {
+    'cache', 'history', 'log', 'logs', 'plugins', 'projects', 'rules',
+    'sessions', 'skills', 'tmp', 'worktrees',
+}
+
+PROJECT_MARKERS = {
+    '.git', 'catalogue.json', 'package.json', 'pyproject.toml', 'requirements.txt',
+    'Cargo.toml', 'go.mod', 'Makefile', 'CMakeLists.txt', 'index.html',
+    'README.md', 'readme.md', 'app.py', 'main.py', 'manage.py',
+}
+PROJECT_CODE_EXTS = {
+    '.py', '.js', '.ts', '.tsx', '.jsx', '.html', '.htm', '.css', '.md',
+    '.sh', '.rs', '.go', '.c', '.cpp', '.h', '.hpp', '.tex', '.ipynb',
+    '.rb', '.java', '.swift', '.kt', '.r', '.R', '.jl',
+}
+
 # Folders to ignore
-IGNORE_FOLDERS = {'.git', 'node_modules', 'venv', '__pycache__', '.vscode', '.cursor', 
+IGNORE_FOLDERS = {'.git', 'node_modules', 'venv', '__pycache__', '.vscode', '.cursor',
+                  '.antigravity-ide', '.agents',
                   'build', 'dist', '.DS_Store', 'env', '.env'}
 
 # How many recent projects to show
 MAX_RECENT = 10
+# Agent worktrees untouched longer than this (with no uncommitted edits) are
+# flagged as stale and hidden from the main dashboard until toggled on.
+AGENT_STALE_DAYS = 30
 
 # Standard macOS / cloud home folders that are never projects.
 # These are excluded entirely from scanning and from every view.
@@ -277,10 +324,13 @@ def item_filter_attrs(project: Dict) -> str:
     gid = html.escape(str(project.get("sorter_group_id") or ""), quote=True)
     glabel = html.escape(str(project.get("sorter_group") or ""), quote=True)
     repo = html.escape(str(project.get("sorter_repo") or ""), quote=True)
+    stale = "true" if project.get("is_stale") else "false"
+    raw_vis = str(((project.get("git") or {}).get("visibility") or "")).lower()
+    vis = raw_vis if raw_vis in ("public", "private") else "local"
     return (
         f'data-category="{cat}" data-pinned="{pinned}" '
         f'data-source="{source}" data-group="{gid}" data-group-label="{glabel}" '
-        f'data-repo="{repo}"'
+        f'data-repo="{repo}" data-stale="{stale}" data-visibility="{vis}"'
     )
 
 
@@ -365,6 +415,261 @@ def _append_scanned(projects: List[Dict], folder: Path, category: str,
             projects.append(project)
 
 
+def _looks_like_project(path: Path) -> bool:
+    """True if ``path`` looks like a real project or worktree (not empty or dotfile-only)."""
+    if not path.is_dir():
+        return False
+    try:
+        entries = [e for e in os.listdir(path) if e != '.DS_Store']
+    except OSError:
+        return False
+    if not entries:
+        return False
+    non_hidden = [e for e in entries if not e.startswith('.')]
+    if not non_hidden:
+        return False
+    if set(entries) & PROJECT_MARKERS:
+        return True
+    code_files = [
+        e for e in non_hidden
+        if (path / e).is_file() and Path(e).suffix in PROJECT_CODE_EXTS
+    ]
+    return len(code_files) >= 2
+
+
+def _iter_agent_project_dirs(root: Path, max_depth: int = 2) -> List[Path]:
+    """Find project-like directories under an agent workspace root without descending into projects."""
+    if not root.is_dir():
+        return []
+    found: List[Path] = []
+
+    def _walk(curr: Path, depth: int) -> None:
+        if depth > max_depth:
+            return
+        try:
+            children = sorted(curr.iterdir())
+        except (PermissionError, OSError):
+            return
+        for child in children:
+            if not child.is_dir() or child.name.startswith('.') or child.name in IGNORE_FOLDERS:
+                continue
+            if _looks_like_project(child):
+                found.append(child)
+            elif depth < max_depth:
+                _walk(child, depth + 1)
+
+    _walk(root, 1)
+    return found
+
+
+def _agent_entry_title(project_dir: Path, parent_hint: Optional[str], base_title: str) -> str:
+    """Make worktree/agent folder titles clearly identify both parent project and worktree."""
+    leaf = project_dir.name
+    if parent_hint:
+        if base_title.lower() == leaf.lower():
+            return f"{parent_hint} · {leaf}"
+        if leaf.lower() not in base_title.lower():
+            return f"{base_title} · {leaf}"
+    return base_title
+
+
+def _agent_prefix(project_dir: Path, parent_hint: Optional[str]) -> str:
+    """Derive a stable grouping prefix for an agent worktree or scratch project."""
+    if parent_hint and not re.match(r'^[0-9a-f-]{8,}$', parent_hint, re.I):
+        return parent_hint
+    name = project_dir.name
+    # Strip common agent/worktree/date/hash suffixes so siblings group together.
+    cleaned = re.sub(r'[-_](?:agent|worktree|wt)[-_][A-Za-z0-9_-]+$', '', name, flags=re.I)
+    cleaned = re.sub(r'[-_]\d{4}-\d{2}-\d{2}(?:[-_][A-Za-z0-9]+)?$', '', cleaned)
+    cleaned = re.sub(r'[-_][0-9a-f]{6,}$', '', cleaned, flags=re.I)
+    return cleaned or name
+
+
+def _format_age_days(age_days: float) -> str:
+    d = max(0, int(age_days))
+    if d < 1:
+        return "today"
+    if d < 60:
+        return f"{d}d"
+    if d < 365:
+        return f"{d // 30}mo"
+    return f"{d // 365}y"
+
+
+def _is_stale_agent(entry: Dict, now_ts: float) -> bool:
+    """True when an agent folder has no uncommitted work and is older than AGENT_STALE_DAYS."""
+    git = entry.get('git') or {}
+    if git.get('is_repo') and git.get('uncommitted', 0) > 0:
+        return False
+    latest = max(entry.get('last_commit_ts') or 0, entry.get('mtime') or 0)
+    if latest <= 0:
+        return True
+    return (now_ts - latest) > (AGENT_STALE_DAYS * 86400)
+
+
+def _group_agent_projects(entries: List[Dict], now_ts: Optional[float] = None) -> List[Dict]:
+    """Collapse agent worktrees sharing a project prefix into one grouped entry."""
+    if not entries:
+        return []
+    now = now_ts if now_ts is not None else datetime.now().timestamp()
+    buckets: Dict[str, List[Dict]] = {}
+    order: List[str] = []
+    for entry in entries:
+        prefix = entry.get('agent_prefix') or entry.get('id') or entry.get('title') or ''
+        key = prefix.lower()
+        if key not in buckets:
+            buckets[key] = []
+            order.append(key)
+        buckets[key].append(entry)
+
+    grouped: List[Dict] = []
+    for key in order:
+        items = buckets[key]
+        items.sort(
+            key=lambda p: (
+                not _is_stale_agent(p, now),
+                max(p.get('last_commit_ts') or 0, p.get('mtime') or 0),
+            ),
+            reverse=True,
+        )
+        rep = dict(items[0])
+        prefix = rep.get('agent_prefix') or rep.get('title')
+        latest_ts = max(
+            max(p.get('last_commit_ts') or 0, p.get('mtime') or 0)
+            for p in items
+        )
+        age_days = max(0.0, (now - latest_ts) / 86400.0) if latest_ts > 0 else 999.0
+        group_items = []
+        tags: List[str] = []
+        for p in items:
+            p_ts = max(p.get('last_commit_ts') or 0, p.get('mtime') or 0)
+            p_age = max(0.0, (now - p_ts) / 86400.0) if p_ts > 0 else 999.0
+            g = p.get('git') or {}
+            group_items.append({
+                'name': Path(p['path']).name,
+                'path': p['path'],
+                'rel_path': p.get('rel_path', ''),
+                'age_label': _format_age_days(p_age),
+                'is_stale': _is_stale_agent(p, now),
+                'orphaned': bool(g.get('orphaned_worktree')),
+                'dirty': int(g.get('uncommitted') or 0),
+                'runnable': bool(p.get('runnable')),
+                'agent_source': p.get('agent_source') or 'agent',
+            })
+            for t in (p.get('tags') or []):
+                if t not in tags:
+                    tags.append(t)
+
+        rep['agent_prefix'] = prefix
+        rep['agent_count'] = len(items)
+        rep['agent_group_items'] = group_items
+        rep['age_days'] = round(age_days, 1)
+        rep['age_label'] = _format_age_days(age_days)
+        rep['is_stale'] = all(item['is_stale'] for item in group_items)
+        rep['tags'] = tags
+        if len(items) > 1:
+            rep['title'] = prefix
+            sources = sorted({i['agent_source'] for i in group_items})
+            rep['oneLiner'] = (
+                f"{len(items)} agent worktrees ({', '.join(sources)}) · "
+                f"newest {rep['age_label']} ago"
+            )
+            rep['description'] = rep['oneLiner']
+        grouped.append(rep)
+
+    return grouped
+
+
+def scan_agent_projects(local_projects: List[Dict], pinned_paths: List[str],
+                        cursor_recent: List[str], seen_paths: Set[str]) -> List[Dict]:
+    """Discover project-like folders inside Claude, Cursor, Antigravity, and Codex agent dirs."""
+    discovered: List[Dict] = []
+
+    def _add(target: Path, agent_tag: str, parent_hint: Optional[str] = None) -> None:
+        target_str = str(target)
+        if target_str in seen_paths:
+            return
+        seen_paths.add(target_str)
+        entry = create_project_entry(target, "AGENTS", pinned_paths, cursor_recent)
+        if not entry:
+            return
+        prefix = _agent_prefix(target, parent_hint)
+        entry['agent_prefix'] = prefix
+        entry['title'] = _agent_entry_title(target, parent_hint, entry['title'])
+        entry['agent_source'] = agent_tag
+        tags = list(entry.get('tags') or [])
+        if agent_tag not in tags:
+            tags.insert(0, agent_tag)
+        entry['tags'] = tags
+        discovered.append(entry)
+
+    # 1. Per-project worktrees (.claude/worktrees/* and .cursor/worktrees/*)
+    for proj in local_projects:
+        proj_path = Path(proj['path'])
+        for subdir, tag in (('.claude', 'claude-code'), ('.cursor', 'cursor-agent')):
+            wt_dir = proj_path / subdir / 'worktrees'
+            if not wt_dir.is_dir():
+                continue
+            for wt in _iter_agent_project_dirs(wt_dir, max_depth=2):
+                _add(wt, tag, parent_hint=proj_path.name)
+
+    # 2. Cursor global worktrees (~/.cursor/worktrees/<repo>/<id>)
+    if CURSOR_WORKTREES_DIR.is_dir():
+        for wt in _iter_agent_project_dirs(CURSOR_WORKTREES_DIR, max_depth=2):
+            rel_parts = wt.relative_to(CURSOR_WORKTREES_DIR).parts
+            parent_hint = rel_parts[0] if len(rel_parts) >= 2 else None
+            _add(wt, 'cursor-agent', parent_hint=parent_hint)
+
+    # 3. Claude global worktrees, scratch workspaces, and any direct project folders in ~/.claude
+    if CLAUDE_WORKTREES_DIR.is_dir():
+        for wt in _iter_agent_project_dirs(CLAUDE_WORKTREES_DIR, max_depth=2):
+            rel_parts = wt.relative_to(CLAUDE_WORKTREES_DIR).parts
+            parent_hint = rel_parts[0] if len(rel_parts) >= 2 else None
+            _add(wt, 'claude-code', parent_hint=parent_hint)
+
+    if CLAUDE_SCRATCH_DIR.is_dir():
+        for wt in _iter_agent_project_dirs(CLAUDE_SCRATCH_DIR, max_depth=4):
+            _add(wt, 'claude-scratch')
+
+    if CLAUDE_DIR.is_dir():
+        try:
+            for child in sorted(CLAUDE_DIR.iterdir()):
+                if not child.is_dir() or child.name.startswith('.') or child.name in CLAUDE_INTERNAL_DIRS:
+                    continue
+                if _looks_like_project(child):
+                    _add(child, 'claude-code')
+        except (PermissionError, OSError):
+            pass
+
+    # 4. Antigravity worktrees / scratch / playground
+    for tag, root, depth in ANTIGRAVITY_AGENT_DIRS:
+        if root.is_dir():
+            for wt in _iter_agent_project_dirs(root, max_depth=depth):
+                rel_parts = wt.relative_to(root).parts
+                parent_hint = rel_parts[0] if len(rel_parts) >= 2 else None
+                _add(wt, tag, parent_hint=parent_hint)
+
+    # 5. Codex worktrees / projects and any direct project folders in ~/.codex
+    for tag, root, depth in CODEX_AGENT_DIRS:
+        if root.is_dir():
+            for wt in _iter_agent_project_dirs(root, max_depth=depth):
+                rel_parts = wt.relative_to(root).parts
+                parent_hint = rel_parts[0] if len(rel_parts) >= 2 else None
+                _add(wt, tag, parent_hint=parent_hint)
+
+    if CODEX_DIR.is_dir():
+        try:
+            for child in sorted(CODEX_DIR.iterdir()):
+                if not child.is_dir() or child.name.startswith('.') or child.name in CODEX_INTERNAL_DIRS:
+                    continue
+                if _looks_like_project(child):
+                    _add(child, 'codex-agent')
+        except (PermissionError, OSError):
+            pass
+
+    return _group_agent_projects(discovered)
+
+
 def scan_home_folders(pinned_paths: List[str], cursor_recent: List[str],
                       seen_paths: Set[str]) -> List[Dict]:
     """Scan ~ for top-level directories, returning them as project entries."""
@@ -397,28 +702,74 @@ def load_pinned() -> List[str]:
     return []
 
 
-def load_cursor_recent() -> List[str]:
-    """Load Cursor's recent workspaces from its storage."""
-    recent_paths = []
-    if CURSOR_STORAGE.exists():
+def _read_vscdb_recent(db_path: Path) -> List[str]:
+    """Read history.recentlyOpenedPathsList from a VS Code / Cursor / Antigravity IDE state.vscdb."""
+    if not db_path.exists():
+        return []
+    paths: List[str] = []
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
         try:
-            with open(CURSOR_STORAGE, 'r') as f:
-                data = json.load(f)
-            
-            # Get from backupWorkspaces.folders
-            backup = data.get('backupWorkspaces', {})
-            folders = backup.get('folders', [])
-            
-            for folder in folders:
-                uri = folder.get('folderUri', '')
-                if uri.startswith('file://'):
-                    path = uri[7:]  # Remove 'file://'
-                    if path.startswith(str(CODING_ROOT)):
-                        recent_paths.append(path)
-        except Exception as e:
-            print(f"⚠️  Could not read Cursor storage: {e}")
-    
+            row = conn.execute(
+                "SELECT value FROM ItemTable WHERE key = 'history.recentlyOpenedPathsList'"
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row or not row[0]:
+            return []
+        data = json.loads(row[0])
+        for entry in data.get("entries", []):
+            uri = entry.get("folderUri") or (entry.get("workspace") or {}).get("configPath") or ""
+            if uri.startswith("file://"):
+                decoded = urllib.parse.unquote(uri[7:])
+                if decoded and decoded not in paths:
+                    paths.append(decoded)
+    except Exception:
+        pass
+    return paths
+
+
+def _read_storage_json_recent(storage_path: Path) -> List[str]:
+    """Fallback reader for older VS Code / Cursor storage.json backupWorkspaces."""
+    if not storage_path.exists():
+        return []
+    paths: List[str] = []
+    try:
+        with open(storage_path, 'r') as f:
+            data = json.load(f)
+        backup = data.get('backupWorkspaces', {})
+        for folder in backup.get('folders', []):
+            uri = folder.get('folderUri', '')
+            if uri.startswith('file://'):
+                decoded = urllib.parse.unquote(uri[7:])
+                if decoded and decoded not in paths:
+                    paths.append(decoded)
+    except Exception:
+        pass
+    return paths
+
+
+def load_editor_recent() -> List[str]:
+    """Load recent workspaces from Antigravity IDE and Cursor (Antigravity first)."""
+    recent_paths: List[str] = []
+    seen: Set[str] = set()
+    sources = [
+        _read_vscdb_recent(ANTIGRAVITY_STATE_DB),
+        _read_storage_json_recent(ANTIGRAVITY_STORAGE),
+        _read_vscdb_recent(CURSOR_STATE_DB),
+        _read_storage_json_recent(CURSOR_STORAGE),
+    ]
+    for batch in sources:
+        for p in batch:
+            if p not in seen:
+                seen.add(p)
+                recent_paths.append(p)
     return recent_paths
+
+
+def load_cursor_recent() -> List[str]:
+    """Backwards-compatible alias for load_editor_recent()."""
+    return load_editor_recent()
 
 
 def get_folder_mtime(path: Path) -> float:
@@ -508,10 +859,32 @@ def get_remote_visibility(owner: str, repo: str) -> str:
     return result
 
 
+def _inspect_git_marker(project_dir: Path):
+    """Return ``(has_valid_git, is_orphaned_worktree)`` for ``project_dir``."""
+    marker = project_dir / '.git'
+    if not marker.exists():
+        return False, False
+    if marker.is_dir():
+        return True, False
+    # Worktrees / submodules use a `.git` file containing `gitdir: <path>`.
+    try:
+        raw = marker.read_text(encoding='utf-8', errors='ignore').strip()
+        if raw.lower().startswith('gitdir:'):
+            target = raw.split(':', 1)[1].strip()
+            gitdir = Path(target) if os.path.isabs(target) else (project_dir / target)
+            if gitdir.is_dir():
+                return True, False
+            return False, True
+    except OSError:
+        pass
+    return False, True
+
+
 def get_git_info(project_dir: Path) -> Dict:
     """Collect rich git status for a folder (or a file count if not a repo)."""
     info = {
         'is_repo': False,
+        'orphaned_worktree': False,
         'last_commit_iso': None,
         'last_commit_rel': None,
         'last_commit_subject': None,
@@ -528,8 +901,10 @@ def get_git_info(project_dir: Path) -> Dict:
         'file_count': 0,
     }
 
-    if not (project_dir / '.git').exists():
-        # Not a repo: report a top-level item count instead.
+    has_git, orphaned = _inspect_git_marker(project_dir)
+    if not has_git:
+        info['orphaned_worktree'] = orphaned
+        # Not a live repo: report a top-level item count instead.
         try:
             info['file_count'] = len([e for e in os.listdir(project_dir) if e != '.DS_Store'])
         except Exception:
@@ -589,6 +964,11 @@ def get_git_info(project_dir: Path) -> Dict:
             if current:
                 info['current_branch'] = name
 
+    if not info['current_branch']:
+        detached = _git(project_dir, ['rev-parse', '--short', 'HEAD'])
+        if detached and detached.strip():
+            info['current_branch'] = f"HEAD@{detached.strip()}"
+
     # Uncommitted changes
     status = _git(project_dir, ['status', '--porcelain'])
     if status is not None:
@@ -641,6 +1021,8 @@ def find_all_projects() -> List[Dict]:
     if not PUBLIC_MODE:
         home_projects = scan_home_folders(pinned_paths, cursor_recent, seen_paths)
         projects.extend(home_projects)
+        agent_projects = scan_agent_projects(list(projects), pinned_paths, cursor_recent, seen_paths)
+        projects.extend(agent_projects)
     
     return projects
 
@@ -649,6 +1031,8 @@ def create_project_entry(project_dir: Path, category: str,
                         pinned_paths: List[str], cursor_recent: List[str]) -> Optional[Dict]:
     """Create a project entry dict from a folder."""
     try:
+        if github_repos.name_is_hidden(project_dir.name):
+            return None
         path_str = str(project_dir)
         
         # Try to load catalogue.json
@@ -692,6 +1076,8 @@ def create_project_entry(project_dir: Path, category: str,
         # Latest git activity (for Feed/Table views)
         git_info = get_git_info(project_dir)
 
+        demo_url = (metadata.get('demoUrl') or metadata.get('homepage') or '').strip()
+
         project = {
             'id': metadata.get('id', project_dir.name),
             'title': metadata.get('title', project_dir.name),
@@ -704,12 +1090,15 @@ def create_project_entry(project_dir: Path, category: str,
             'rel_path': str(rel_path),
             'screenshot_path': str(screenshot_path) if screenshot_exists else None,
             'screenshot_url': metadata.get('screenshot'),
+            'demo_url': demo_url,
+            'homepage': demo_url,
             'category': category,
             'mtime': mtime,
             'has_catalogue': catalogue_path.exists(),
             'is_pinned': path_str in pinned_paths,
-            'cursor_recent_idx': cursor_recent_idx,  # None if not in Cursor recent
+            'cursor_recent_idx': cursor_recent_idx,  # None if not in IDE recent
             'cursor_url': f"cursor://file/{project_dir}",
+            'antigravity_url': f"antigravity-ide://file/{project_dir}",
             'runnable': runnable,
             'server_type': server_info.get('type') if runnable else None,
             'server_url': server_info.get('url') if runnable else None,
@@ -739,6 +1128,19 @@ def encode_image_to_base64(image_path: str) -> Optional[str]:
             return f"data:image/png;base64,{encoded}"
     except:
         return None
+
+
+def project_demo_url(project: Dict) -> str:
+    """Return the project's live site / GitHub Pages URL (excluding plain github.com repo links)."""
+    for key in ("demo_url", "homepage"):
+        url = (project.get(key) or "").strip()
+        if not url.startswith(("http://", "https://")):
+            continue
+        parsed = urllib.parse.urlparse(url)
+        if parsed.netloc.lower() in ("github.com", "www.github.com"):
+            continue
+        return url
+    return ""
 
 
 def public_open_url(project: Dict) -> str:
@@ -778,11 +1180,19 @@ def github_card_open_actions(project: Dict) -> str:
         )
     clone_url = _js_url(project.get("clone_url") or "")
     name = (project.get("id") or "").replace("'", "\\'")
+    demo_url = project_demo_url(project)
+    live_btn = (
+        f'<a class="action-btn live-btn" href="{html.escape(demo_url, quote=True)}" '
+        f'target="_blank" rel="noopener" onclick="event.stopPropagation()" '
+        f'title="Open live site: {html.escape(demo_url, quote=True)}">🌐</a>'
+        if demo_url else ''
+    )
     return (
         f'<button class="action-btn clone-btn" onclick="cloneRepo(\'{clone_url}\', \'{name}\', event)" '
-        f'title="Clone into ~/{name} and open in Cursor">⬇ Clone</button>'
+        f'title="Clone into ~/{name} and open in editor">⬇ Clone</button>'
         f'<button class="action-btn gen-btn" onclick="cloneRepoSetup(\'{clone_url}\', \'{name}\', event)" '
         f'title="Clone, then auto-generate catalogue.json + screenshot.png locally">⬇✨</button>'
+        f'{live_btn}'
         f'<button class="action-btn both-btn" onclick="openGithub(\'{html_url}\', event)" '
         f'title="Open on GitHub">↗</button>'
     )
@@ -853,6 +1263,13 @@ def resolve_screenshot_src(project: Dict) -> Optional[str]:
 def render_git_status(project: Dict) -> str:
     """Compact one-line git status used on grid/feed cards."""
     g = project.get('git') or {}
+    demo_url = project_demo_url(project)
+    live_pill = (
+        f'<a class="git-pill live-link" href="{html.escape(demo_url, quote=True)}" '
+        f'target="_blank" rel="noopener" onclick="event.stopPropagation()" '
+        f'title="Open live site: {html.escape(demo_url, quote=True)}">↗ Live</a>'
+        if demo_url else ''
+    )
     if project.get('source') == 'github':
         vis = g.get('visibility')
         vis_pill = ('<span class="git-pill pub" title="public on GitHub">🌐 public</span>'
@@ -864,10 +1281,26 @@ def render_git_status(project: Dict) -> str:
                 if project.get('language') else '')
         return ('<div class="gitline">'
                 '<span class="git-pill cloud" title="on GitHub, not cloned locally">☁ GitHub</span>'
-                f'{vis_pill}{lang}{date}</div>')
+                f'{vis_pill}{live_pill}{lang}{date}</div>')
+    extra_pills = []
+    if project.get('agent_count', 0) > 1:
+        extra_pills.append(
+            f'<span class="git-pill agent-count" title="Grouped agent worktrees">{project["agent_count"]} worktrees</span>'
+        )
+    if project.get('is_stale'):
+        age = html.escape(project.get('age_label') or 'stale')
+        extra_pills.append(
+            f'<span class="git-pill stale" title="Last modified over {AGENT_STALE_DAYS} days ago with no uncommitted changes">⏳ stale · {age}</span>'
+        )
+    extra_html = ''.join(extra_pills)
+
     if not g.get('is_repo'):
         n = g.get('file_count', 0)
-        return f'<div class="gitline not-repo"><span class="git-pill files">📁 {n} item{"" if n == 1 else "s"}</span></div>'
+        orphan = (
+            '<span class="git-pill dirty" title="Git worktree whose parent .git entry was removed — check for unmerged files">⚠ orphaned</span>'
+            if g.get('orphaned_worktree') else ''
+        )
+        return f'<div class="gitline not-repo">{extra_html}{orphan}<span class="git-pill files">📁 {n} item{"" if n == 1 else "s"}</span></div>'
 
     parts = []
     cur = next((b for b in g.get('branches', []) if b.get('current')), None)
@@ -894,7 +1327,37 @@ def render_git_status(project: Dict) -> str:
         parts.append('<span class="git-pill remote" title="has remote origin">⬆ remote</span>')
     if g.get('last_commit_rel'):
         parts.append(f'<span class="git-pill date" title="last commit">{html.escape(g["last_commit_rel"])}</span>')
-    return '<div class="gitline">' + ''.join(parts) + '</div>'
+    if live_pill:
+        parts.append(live_pill)
+    return '<div class="gitline">' + extra_html + ''.join(parts) + '</div>'
+
+
+def render_agent_group_list(project: Dict) -> str:
+    """Collapsible list of individual worktrees inside a prefix-grouped agent card."""
+    items = project.get('agent_group_items') or []
+    if len(items) <= 1:
+        return ''
+    rows = []
+    for item in items:
+        epath = item['path'].replace("'", "\\'").replace('"', '\\"')
+        name = html.escape(item['name'])
+        age = html.escape(item.get('age_label') or '')
+        run_btn = (
+            f'<button class="wt-run" onclick="launchApp(\'{epath}\', event)" title="Run server">▶</button>'
+            if item.get('runnable') else ''
+        )
+        rows.append(
+            f'<li>'
+            f'<button class="wt-open" onclick="openProject(\'{epath}\', event)" title="Open {html.escape(item.get("rel_path", ""), quote=True)}">'
+            f'<span class="wt-name">{name}</span><span class="wt-age">{age}</span>'
+            f'</button>{run_btn}'
+            f'</li>'
+        )
+    return (
+        f'<details class="agent-wt-list" onclick="event.stopPropagation()">'
+        f'<summary>{len(items)} worktrees</summary>'
+        f'<ul>{"".join(rows)}</ul></details>'
+    )
 
 
 def render_git_branches(project: Dict) -> str:
@@ -1024,7 +1487,14 @@ def generate_card_html(project: Dict, compact: bool = False, show_category: bool
         if project.get('runnable'):
             stype = project.get('server_type') or 'server'
             btns.append(f'<button class="action-btn run-btn" onclick="launchApp(\'{escaped_path}\', event)" title="Run {stype} server">▶ Run</button>')
-            btns.append(f'<button class="action-btn both-btn" onclick="openBoth(\'{escaped_path}\', event)" title="Open in Cursor and run the app">🚀</button>')
+            btns.append(f'<button class="action-btn both-btn" onclick="openBoth(\'{escaped_path}\', event)" title="Open in editor and run the app">🚀</button>')
+        demo_url = project_demo_url(project)
+        if demo_url:
+            btns.append(
+                f'<a class="action-btn live-btn" href="{html.escape(demo_url, quote=True)}" '
+                f'target="_blank" rel="noopener" onclick="event.stopPropagation()" '
+                f'title="Open live site: {html.escape(demo_url, quote=True)}">🌐</a>'
+            )
         missing_cat = not project.get('has_catalogue')
         missing_shot = (not project.get('screenshot_path')) and project.get('runnable')
         if missing_cat and missing_shot:
@@ -1055,6 +1525,7 @@ def generate_card_html(project: Dict, compact: bool = False, show_category: bool
     )
     name_key = html.escape(project['title'].lower(), quote=True)
     git_status_html = render_git_status(project)
+    agent_group_html = '' if compact else render_agent_group_list(project)
     port_badge = render_port(project)
     data_attrs = (
         f'{item_filter_attrs(project)} '
@@ -1075,6 +1546,7 @@ def generate_card_html(project: Dict, compact: bool = False, show_category: bool
             <h3>{project['title']}</h3>
             <p class="one-liner">{one_liner}</p>
             {git_status_html}
+            {agent_group_html}
             {f'<p class="project-path">{project["rel_path"]}</p>' if not compact else ''}
             {tags_html}
         </div>
@@ -1244,7 +1716,14 @@ def generate_feed_card_html(project: Dict) -> str:
         stype = project.get('server_type') or 'server'
         actions = (
             f'<button class="action-btn run-btn" onclick="launchApp(\'{escaped_path}\', event)" title="Run {stype} server">▶ Run</button>'
-            f'<button class="action-btn both-btn" onclick="openBoth(\'{escaped_path}\', event)" title="Open in Cursor + run app">🚀 Both</button>'
+            f'<button class="action-btn both-btn" onclick="openBoth(\'{escaped_path}\', event)" title="Open in editor + run app">🚀 Both</button>'
+        )
+    demo_url = project_demo_url(project)
+    if demo_url:
+        actions += (
+            f'<a class="action-btn live-btn" href="{html.escape(demo_url, quote=True)}" '
+            f'target="_blank" rel="noopener" onclick="event.stopPropagation()" '
+            f'title="Open live site: {html.escape(demo_url, quote=True)}">🌐 Live</a>'
         )
     missing_cat = not project.get('has_catalogue')
     missing_shot = (not project.get('screenshot_path')) and project.get('runnable')
@@ -1268,6 +1747,7 @@ def generate_feed_card_html(project: Dict) -> str:
     )
     git_status_html = render_git_status(project)
     git_branches_html = render_git_branches(project)
+    agent_group_html = render_agent_group_list(project)
     port_badge = render_port(project)
     group = project.get("sorter_group") or ""
     group_chip = (
@@ -1286,11 +1766,12 @@ def generate_feed_card_html(project: Dict) -> str:
             <p class="feed-desc">{desc}</p>
             {commit_html}
             {git_status_html}
+            {agent_group_html}
             {git_branches_html}
             {changes_html}
             {tags_html}
             <div class="feed-actions">
-                <button class="action-btn open-btn" onclick="openProject('{escaped_path}', event)">Open in Cursor</button>
+                <button class="action-btn open-btn" onclick="openProject('{escaped_path}', event)">Open in Antigravity IDE</button>
                 {actions}
                 <button class="action-btn manage-inline" onclick="openManage('{escaped_path}', event)" title="Manage">⚙ Manage</button>
                 <span class="feed-path">{html.escape(project.get('rel_path',''))}</span>
@@ -1409,7 +1890,12 @@ def generate_table_html(projects: List[Dict], columns: Optional[List[Dict]] = No
 
         # Git dimension cells
         cur = next((b for b in g.get('branches', []) if b.get('current')), None)
-        branch = html.escape(g.get('current_branch') or '') if is_repo else '—'
+        if is_repo:
+            branch = html.escape(g.get('current_branch') or '')
+        elif g.get('orphaned_worktree'):
+            branch = '⚠ orphaned'
+        else:
+            branch = '—'
         if cur and (cur.get('ahead') or cur.get('behind')):
             sync = f'↑{cur.get("ahead",0)} ↓{cur.get("behind",0)}'
             sync_sort = cur.get('ahead', 0) + cur.get('behind', 0)
@@ -1443,6 +1929,13 @@ def generate_table_html(projects: List[Dict], columns: Optional[List[Dict]] = No
             run_cell = (
                 f'<button class="action-btn run-btn tbl-run" onclick="launchApp(\'{escaped_path}\', event)" '
                 f'title="Run server">▶</button>'
+            )
+        demo_url = project_demo_url(p)
+        if demo_url:
+            run_cell += (
+                f'<a class="action-btn live-btn tbl-run" href="{html.escape(demo_url, quote=True)}" '
+                f'target="_blank" rel="noopener" onclick="event.stopPropagation()" '
+                f'title="Open live site: {html.escape(demo_url, quote=True)}">🌐</a>'
             )
         manage_cell = (
             f'<button class="action-btn manage-inline tbl-run" onclick="openManage(\'{escaped_path}\', event)" '
@@ -1611,16 +2104,17 @@ def generate_html(projects: List[Dict]) -> str:
     # Category filter chips (only categories that actually have projects)
     cat_emoji = {"RESEARCH": "🔬", "TEACHING": "📚", "TOOLS": "🛠️",
                  "PUZZLES": "🧩", "HARDWARE": "🔧", "OTHER": "📂", "HOME": "🏠",
-                 "GITHUB": "☁"}
-    cat_label_override = {"GITHUB": "GitHub"}
+                 "AGENTS": "🤖", "GITHUB": "☁"}
+    cat_label_override = {"GITHUB": "GitHub", "AGENTS": "Agents"}
     present_categories = []
-    for cat in MAIN_CATEGORIES + ["OTHER", "HOME", "GITHUB"]:
+    for cat in MAIN_CATEGORIES + ["OTHER", "HOME", "AGENTS", "GITHUB"]:
         count = sum(1 for p in display_projects if p['category'] == cat)
         if count:
             present_categories.append((cat, count))
 
-    n_local = sum(1 for p in display_projects if p.get('source') != 'github')
+    n_local = sum(1 for p in display_projects if p.get('source') != 'github' and not p.get('is_stale'))
     n_github = sum(1 for p in display_projects if p.get('source') == 'github')
+    stale_agent_count = sum(1 for p in display_projects if p.get('is_stale'))
 
     filter_chips = ['<button class="fchip active" data-filter="all" onclick="setFilter(this,\'all\')">All</button>']
     if not PUBLIC_MODE:
@@ -1634,11 +2128,40 @@ def generate_html(projects: List[Dict]) -> str:
         for cat, count in present_categories:
             emoji = cat_emoji.get(cat, '📁')
             label = cat_label_override.get(cat, cat.title())
+            if cat == 'AGENTS':
+                active_cnt = sum(1 for p in display_projects if p['category'] == 'AGENTS' and not p.get('is_stale'))
+                count_str = f'{active_cnt}' if active_cnt == count else f'{active_cnt}/{count}'
+            else:
+                count_str = str(count)
             filter_chips.append(
                 f'<button class="fchip" data-filter="{cat}" onclick="setFilter(this,\'{cat}\')">'
-                f'{emoji} {label} <span class="fchip-count">{count}</span></button>'
+                f'{emoji} {label} <span class="fchip-count">{count_str}</span></button>'
+            )
+        if stale_agent_count:
+            filter_chips.append(
+                f'<label class="fchip stale-toggle" title="Show stale agent worktree groups (&gt;{AGENT_STALE_DAYS}d old with no uncommitted edits)">'
+                f'<input type="checkbox" id="showStaleAgents" onchange="toggleStaleAgents(this.checked)">'
+                f' ⏳ Stale <span class="fchip-count">{stale_agent_count}</span></label>'
             )
     filter_chips_html = ''.join(filter_chips)
+
+    if not PUBLIC_MODE:
+        n_pub = sum(1 for p in display_projects
+                    if not p.get('is_stale') and ((p.get('git') or {}).get('visibility') == 'public'))
+        n_priv = sum(1 for p in display_projects
+                     if not p.get('is_stale') and ((p.get('git') or {}).get('visibility') != 'public'))
+        vis_filters_block = (
+            '<div class="filter-row">'
+            '<span class="filter-row-label">Visibility</span>'
+            '<div class="filter-chips vis-chips" id="visFilterChips">'
+            '<button class="fchip active" data-vis="all" onclick="setVisFilter(this,\'all\')">Both</button>'
+            f'<button class="fchip" data-vis="public" onclick="setVisFilter(this,\'public\')" title="Public GitHub repos">🌐 Public <span class="fchip-count">{n_pub}</span></button>'
+            f'<button class="fchip" data-vis="private" onclick="setVisFilter(this,\'private\')" title="Private GitHub repos and local-only folders">🔒 Private <span class="fchip-count">{n_priv}</span></button>'
+            '</div>'
+            '</div>'
+        )
+    else:
+        vis_filters_block = ''
 
     group_chip_bits = []
     for col in group_data.get("columns") or []:
@@ -1710,7 +2233,7 @@ def generate_html(projects: List[Dict]) -> str:
                     <button class="legend-btn" onclick="toggleLegend()" title="Show key for icons and colors">? Legend</button>'''
         public_page_js = "true"
     else:
-        page_title = "Cursor Project Launcher"
+        page_title = "Project Launcher"
         page_description = ""
         header_heading = "Project Launcher"
         header_right = f'''<div class="stats">
@@ -1720,12 +2243,22 @@ def generate_html(projects: List[Dict]) -> str:
                             <div class="stat" id="serverStatus">⏳</div>
                         </div>
                         <button class="shutdown-btn" onclick="shutdownDashboard()" title="Stop the Project Launcher server">⏹ Stop server</button>'''
-        extra_controls = '''<button class="port-overview-btn" id="portsBtn" onclick="openPorts()" title="All designated ports + conflicts">🔌 Ports</button>
-                    <button class="port-overview-btn newproj-btn" onclick="newProject()" title="Create a new folder in ~ and open it in Cursor">＋ New project</button>
+        extra_controls = '''<div class="editor-switcher" id="editorSwitcher" title="Default IDE for project clicks">
+                        <button class="editor-btn" data-editor="antigravity" onclick="setEditor('antigravity')">⚡ Antigravity</button>
+                        <button class="editor-btn" data-editor="cursor" onclick="setEditor('cursor')">Cursor</button>
+                    </div>
+                    <button class="port-overview-btn" id="portsBtn" onclick="openPorts()" title="All designated ports + conflicts">🔌 Ports</button>
+                    <button class="port-overview-btn newproj-btn" id="newProjBtn" onclick="newProject()" title="Create a new folder in ~ and open it in Antigravity IDE">＋ New project</button>
                     <button class="port-overview-btn" id="refreshBtn" onclick="reloadWithFreshCards()" title="Rescan local folders and git status, then reload">↻ Refresh</button>
                     <button class="port-overview-btn" id="ghRefreshBtn" onclick="refreshGithub()" title="Re-fetch your GitHub repos (incl. private)">↻ GitHub</button>
                     <button class="legend-btn" onclick="toggleLegend()" title="Show key for icons and colors">? Legend</button>'''
         public_page_js = "false"
+
+    theme_switcher_html = '''<div class="theme-switcher" id="themeSwitcher" role="group" aria-label="Color theme">
+                            <button class="theme-btn" data-theme-pref="auto" onclick="setTheme('auto')" title="Follow system light/dark appearance">Auto</button>
+                            <button class="theme-btn" data-theme-pref="light" onclick="setTheme('light')" title="Light mode">☀</button>
+                            <button class="theme-btn" data-theme-pref="dark" onclick="setTheme('dark')" title="Dark mode">🌙</button>
+                        </div>'''
 
     # Full HTML
     page = f'''<!DOCTYPE html>
@@ -1733,12 +2266,28 @@ def generate_html(projects: List[Dict]) -> str:
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="color-scheme" content="light dark">
     <title>{page_title}</title>
     {page_description}
     <meta name="theme-color" content="#1a1a2e">
     <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
     <link rel="manifest" href="manifest.webmanifest">
+    <script>
+        (function() {{
+            let pref = 'auto';
+            try {{
+                const saved = localStorage.getItem('dashboardTheme');
+                if (saved === 'light' || saved === 'dark' || saved === 'auto') pref = saved;
+            }} catch (e) {{}}
+            const sysLight = window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+            const resolved = pref === 'auto' ? (sysLight ? 'light' : 'dark') : pref;
+            document.documentElement.setAttribute('data-theme', resolved);
+            document.documentElement.setAttribute('data-theme-pref', pref);
+            const meta = document.querySelector('meta[name="theme-color"]');
+            if (meta) meta.setAttribute('content', resolved === 'light' ? '#f4f5f8' : '#0a0a0b');
+        }})();
+    </script>
     <style>
         * {{ margin: 0; padding: 0; box-sizing: border-box; }}
         
@@ -2191,11 +2740,16 @@ def generate_html(projects: List[Dict]) -> str:
         /* Modern, high-contrast, neutral theme (overrides + new views)   */
         /* ============================================================== */
         :root {{
+            color-scheme: dark;
             --bg:#0a0a0b;
             --bg-grad: radial-gradient(1100px 560px at 72% -12%, #16161b 0%, #0a0a0b 62%);
             --surface:#151518;
             --surface-2:#1c1c20;
             --surface-3:#26262c;
+            --card-bg:var(--surface);
+            --card-bg-hover:var(--surface-2);
+            --card-thumb-bg:var(--surface-3);
+            --git-pill-bg:var(--surface-3);
             --border:#2a2a31;
             --border-strong:#3b3b44;
             --text:#f5f5f6;
@@ -2205,12 +2759,62 @@ def generate_html(projects: List[Dict]) -> str:
             --accent-2:#9b8cff;
             --green:#3ecf8e;
             --green-strong:#33bd80;
+            --danger:#ef6e6e;
+            --on-accent:#0a0a0b;
+            --on-fchip:#0a0a0b;
+            --overlay-pill-bg:rgba(0,0,0,.68);
+            --chip-live-bg:rgba(0,0,0,.35);
+            --modal-backdrop:rgba(0,0,0,.6);
+            --git-ahead:#7dd3a8;
+            --git-behind:#e0a35e;
+            --git-dirty:#efb06e;
+            --git-pub:#7dd3a8;
+            --git-priv:#e6c45e;
             --radius:12px;
             --shadow:0 10px 32px rgba(0,0,0,.5);
             --c-research:#7c9cff; --c-teaching:#5ec98b; --c-tools:#e0a35e;
             --c-puzzles:#b48ef0; --c-hardware:#ef6e6e; --c-other:#9aa0aa;
             --c-home:#5ec9c0; --c-pinned:#e6c45e; --c-recent:#6cc6d6;
+            --c-agents:#c084fc;
             --c-github:#b3b9c4;
+        }}
+        :root[data-theme="light"] {{
+            color-scheme: light;
+            --bg:#f5f6fa;
+            --bg-grad: radial-gradient(1100px 560px at 72% -12%, #ffffff 0%, #f1f3f8 62%);
+            --surface:#ffffff;
+            --surface-2:#f6f7fa;
+            --surface-3:#e9ecf3;
+            --card-bg:#e1e5ee;
+            --card-bg-hover:#d6dbe6;
+            --card-thumb-bg:#cdd3e0;
+            --git-pill-bg:#f4f6fa;
+            --border:#d5dbe6;
+            --border-strong:#bac2d2;
+            --text:#111318;
+            --text-dim:#444b59;
+            --text-faint:#687082;
+            --accent:#2563eb;
+            --accent-2:#6d28d9;
+            --green:#16a34a;
+            --green-strong:#15803d;
+            --danger:#dc2626;
+            --on-accent:#ffffff;
+            --on-fchip:#ffffff;
+            --overlay-pill-bg:rgba(255,255,255,.9);
+            --chip-live-bg:rgba(255,255,255,.85);
+            --modal-backdrop:rgba(15,23,42,.38);
+            --git-ahead:#15803d;
+            --git-behind:#b45309;
+            --git-dirty:#c2410c;
+            --git-pub:#15803d;
+            --git-priv:#a16207;
+            --shadow:0 10px 28px rgba(15,23,42,.1);
+            --c-research:#4f46e5; --c-teaching:#16a34a; --c-tools:#d97706;
+            --c-puzzles:#7c3aed; --c-hardware:#dc2626; --c-other:#64748b;
+            --c-home:#0d9488; --c-pinned:#ca8a04; --c-recent:#0891b2;
+            --c-agents:#9333ea;
+            --c-github:#64748b;
         }}
 
         body {{
@@ -2221,6 +2825,7 @@ def generate_html(projects: List[Dict]) -> str:
         }}
 
         .main-content {{ padding:24px clamp(16px,4vw,48px); max-width:1640px; margin:0 auto; }}
+        body.view-table .main-content {{ max-width:none; padding:24px clamp(14px,2vw,28px); }}
 
         header {{ display:flex; flex-direction:column; gap:14px; margin-bottom:22px; text-align:left; }}
         .header-top {{ display:flex; align-items:flex-start; justify-content:space-between; gap:16px; flex-wrap:wrap; }}
@@ -2248,13 +2853,15 @@ def generate_html(projects: List[Dict]) -> str:
         .search-box input:focus {{ background:var(--surface); border-color:var(--accent);
             box-shadow:0 0 0 3px rgba(110,168,254,.18); }}
 
-        .view-switcher {{ display:flex; background:var(--surface); border:1px solid var(--border);
+        .view-switcher, .editor-switcher, .theme-switcher {{ display:flex; background:var(--surface); border:1px solid var(--border);
             border-radius:10px; padding:3px; gap:2px; }}
-        .view-btn {{ border:none; background:transparent; color:var(--text-dim); cursor:pointer;
+        .view-btn, .editor-btn, .theme-btn {{ border:none; background:transparent; color:var(--text-dim); cursor:pointer;
             padding:7px 13px; border-radius:7px; font-size:13px; font-weight:600;
-            display:flex; align-items:center; gap:6px; transition:background .15s,color .15s; }}
-        .view-btn:hover {{ color:var(--text); }}
-        .view-btn.active {{ background:var(--surface-3); color:var(--text); }}
+            display:flex; align-items:center; gap:6px; transition:background .15s,color .15s; white-space:nowrap; }}
+        .theme-btn {{ padding:5px 10px; font-size:12px; }}
+        .view-btn:hover, .editor-btn:hover, .theme-btn:hover {{ color:var(--text); }}
+        .view-btn.active, .theme-btn.active {{ background:var(--surface-3); color:var(--text); }}
+        .editor-btn.active {{ background:color-mix(in srgb, var(--accent) 18%, transparent); color:var(--accent); }}
 
         .view {{ animation:fadeView .2s ease; }}
         @keyframes fadeView {{ from {{ opacity:0; transform:translateY(4px); }} to {{ opacity:1; transform:none; }} }}
@@ -2270,7 +2877,7 @@ def generate_html(projects: List[Dict]) -> str:
         .chip-tools::before{{background:var(--c-tools);}} .chip-puzzles::before{{background:var(--c-puzzles);}}
         .chip-hardware::before{{background:var(--c-hardware);}} .chip-other::before{{background:var(--c-other);}}
         .chip-home::before{{background:var(--c-home);}} .chip-pinned::before{{background:var(--c-pinned);}}
-        .chip-recent::before{{background:var(--c-recent);}} .chip-github::before{{background:var(--c-github);}}
+        .chip-recent::before{{background:var(--c-recent);}} .chip-agents::before{{background:var(--c-agents);}} .chip-github::before{{background:var(--c-github);}}
         .chip-group::before{{background:#667eea;}}
         .group-pick {{
             max-width: 160px; background:var(--surface); color:var(--text);
@@ -2279,17 +2886,17 @@ def generate_html(projects: List[Dict]) -> str:
         }}
         .group-pick:focus {{ border-color:var(--accent); }}
         .cat-github{{--dot:var(--c-github);background:none;color:var(--text);}}
-        .badge.cat-github {{ background:rgba(0,0,0,.6); color:var(--text); }}
+        .badge.cat-github {{ background:var(--overlay-pill-bg); color:var(--text); }}
 
         /* GitHub (not-cloned) cards */
         .github-card {{ border-style:dashed; border-color:var(--border-strong); }}
         .github-card .screenshot-container {{ background:var(--surface-2); }}
         .github-card:hover {{ border-style:solid; }}
         .git-pill.cloud {{ color:var(--text); background:var(--surface-3); }}
-        .action-btn.clone-btn {{ background:var(--accent); color:#0a0a0b; flex:1; }}
+        .action-btn.clone-btn {{ background:var(--accent); color:var(--on-accent); flex:1; }}
         .action-btn.clone-btn:hover {{ filter:brightness(1.08); }}
-        .newproj-btn {{ background:var(--accent); color:#0a0a0b; border-color:var(--accent); }}
-        .newproj-btn:hover {{ filter:brightness(1.08); color:#0a0a0b; }}
+        .newproj-btn {{ background:var(--accent); color:var(--on-accent); border-color:var(--accent); }}
+        .newproj-btn:hover {{ filter:brightness(1.08); color:var(--on-accent); }}
         .gh-tag {{ font-size:10px; color:var(--text-faint); }}
         .github-row td {{ opacity:.92; }}
 
@@ -2313,6 +2920,7 @@ def generate_html(projects: List[Dict]) -> str:
         .cat-hardware{{--dot:var(--c-hardware);background:none;color:var(--text);}}
         .cat-other{{--dot:var(--c-other);background:none;color:var(--text);}}
         .cat-home{{--dot:var(--c-home);background:none;color:var(--text);}}
+        .cat-agents{{--dot:var(--c-agents);background:none;color:var(--text);}}
         .row-handle {{ color:var(--text-faint); }}
         .row-handle:hover {{ color:var(--text); }}
         .rows-hint {{ color:var(--text-faint); }}
@@ -2326,44 +2934,44 @@ def generate_html(projects: List[Dict]) -> str:
         .row-content::-webkit-scrollbar-thumb {{ background:var(--border-strong); border-radius:4px; }}
         .row-content::-webkit-scrollbar-thumb:hover {{ background:var(--text-faint); }}
 
-        .project-card {{ background:var(--surface); border:1px solid var(--border);
+        .project-card {{ background:var(--card-bg); border:1px solid var(--border);
             border-radius:var(--radius); width:200px;
             transition:transform .18s ease,border-color .18s ease,background .18s ease; }}
-        .project-card:hover {{ transform:translateY(-3px); background:var(--surface-2);
+        .project-card:hover {{ transform:translateY(-3px); background:var(--card-bg-hover);
             border-color:var(--border-strong); box-shadow:var(--shadow); }}
-        .screenshot-container {{ height:120px; background:var(--surface-3); }}
+        .screenshot-container {{ height:120px; background:var(--card-thumb-bg); }}
         .no-screenshot {{ opacity:.25; }}
 
-        .badge {{ background:rgba(0,0,0,.6); border:1px solid var(--border); color:var(--text-dim);
+        .badge {{ background:var(--overlay-pill-bg); border:1px solid var(--border); color:var(--text-dim);
             border-radius:6px; padding:2px 7px; backdrop-filter:blur(6px); }}
         .badge.cat-pinned,.badge.cat-recent,.badge.cat-research,.badge.cat-teaching,
-        .badge.cat-tools,.badge.cat-puzzles,.badge.cat-hardware,.badge.cat-other,.badge.cat-home {{
-            background:rgba(0,0,0,.6); color:var(--text); }}
+        .badge.cat-tools,.badge.cat-puzzles,.badge.cat-hardware,.badge.cat-other,.badge.cat-home,.badge.cat-agents {{
+            background:var(--overlay-pill-bg); color:var(--text); }}
         .badge.server {{ color:var(--green);
-            background:color-mix(in srgb,var(--green) 20%, #000);
+            background:color-mix(in srgb,var(--green) 18%, var(--surface));
             border-color:color-mix(in srgb,var(--green) 40%, transparent); }}
 
-        .action-btn {{ border:1px solid transparent; border-radius:8px; color:#0a0a0b; }}
+        .action-btn {{ border:1px solid transparent; border-radius:8px; color:var(--on-accent); }}
         .action-btn.run-btn {{ background:var(--green); }}
         .action-btn.run-btn:hover {{ background:var(--green-strong); }}
         .action-btn.both-btn {{ background:var(--surface-3); color:var(--text); border-color:var(--border-strong); }}
         .action-btn.both-btn:hover {{ background:var(--border-strong); }}
-        .action-btn.gen-btn {{ background:var(--accent-2); color:#0a0a0b; }}
+        .action-btn.gen-btn {{ background:var(--accent-2); color:var(--on-accent); }}
         .action-btn.gen-btn:hover {{ filter:brightness(1.1); }}
 
         .project-info h3 {{ font-weight:600; color:var(--text); -webkit-line-clamp:1; }}
         .one-liner {{ color:var(--text-faint); }}
-        .pin-btn {{ background:rgba(0,0,0,.6); border:1px solid var(--border); }}
-        .pin-btn.pinned {{ background:color-mix(in srgb,var(--c-pinned) 28%, #000); }}
+        .pin-btn {{ background:var(--overlay-pill-bg); border:1px solid var(--border); }}
+        .pin-btn.pinned {{ background:color-mix(in srgb,var(--c-pinned) 26%, var(--surface)); }}
 
         /* Feed view */
         .feed-container {{ display:flex; flex-direction:column; gap:14px; max-width:780px; margin:0 auto; }}
-        .feed-card {{ display:flex; gap:16px; background:var(--surface); border:1px solid var(--border);
+        .feed-card {{ display:flex; gap:16px; background:var(--card-bg); border:1px solid var(--border);
             border-radius:14px; padding:14px; transition:border-color .18s,background .18s; }}
-        .feed-card:hover {{ border-color:var(--border-strong); background:var(--surface-2); }}
+        .feed-card:hover {{ border-color:var(--border-strong); background:var(--card-bg-hover); }}
         .feed-thumb {{ flex:0 0 45%; width:45%; aspect-ratio:16/10; align-self:stretch; min-height:170px;
             border-radius:10px; overflow:hidden;
-            background:var(--surface-3); display:flex; align-items:center; justify-content:center; cursor:pointer; }}
+            background:var(--card-thumb-bg); display:flex; align-items:center; justify-content:center; cursor:pointer; }}
         .feed-screenshot {{ width:100%; height:100%; object-fit:cover; }}
         .feed-body {{ flex:1; min-width:0; display:flex; flex-direction:column; gap:8px; }}
         .feed-head {{ display:flex; align-items:center; gap:10px; }}
@@ -2392,31 +3000,34 @@ def generate_html(projects: List[Dict]) -> str:
             font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }}
 
         /* Table view */
-        .table-container {{ overflow-x:auto; border:1px solid var(--border); border-radius:12px;
+        .table-container {{ width:100%; overflow-x:auto; border:1px solid var(--border); border-radius:12px;
             background:var(--surface); }}
         .data-table {{ width:100%; border-collapse:collapse; font-size:13px; }}
         .data-table thead th {{ position:sticky; top:0; background:var(--surface-2); color:var(--text-dim);
-            text-align:left; font-weight:600; padding:11px 14px; border-bottom:1px solid var(--border);
+            text-align:left; font-weight:600; padding:10px 10px; border-bottom:1px solid var(--border);
             white-space:nowrap; user-select:none; }}
         .data-table th.sortable-th {{ cursor:pointer; }}
         .data-table th.sortable-th:hover {{ color:var(--text); }}
         .data-table th.sort-asc::after {{ content:' ↑'; color:var(--accent); }}
         .data-table th.sort-desc::after {{ content:' ↓'; color:var(--accent); }}
-        .data-table tbody td {{ padding:10px 14px; border-bottom:1px solid var(--border); color:var(--text-dim); }}
+        .data-table tbody td {{ padding:9px 10px; border-bottom:1px solid var(--border); color:var(--text-dim);
+            white-space:nowrap; }}
         .data-table tbody tr {{ cursor:pointer; transition:background .12s; }}
         .data-table tbody tr:hover {{ background:var(--surface-2); }}
         .data-table tbody tr:last-child td {{ border-bottom:none; }}
-        .td-title {{ color:var(--text); font-weight:600; white-space:nowrap; }}
+        .td-title {{ color:var(--text); font-weight:600; white-space:nowrap;
+            max-width:clamp(180px,22vw,440px); overflow:hidden; text-overflow:ellipsis; }}
         .td-desc {{ color:var(--text-faint); max-width:340px; overflow:hidden;
             text-overflow:ellipsis; white-space:nowrap; }}
-        .td-run {{ text-align:center; }}
-        .tbl-run {{ padding:4px 9px; font-size:12px; flex:0 0 auto; }}
+        .td-run {{ text-align:right; white-space:nowrap; }}
+        .td-run .tbl-run {{ margin-left:3px; }}
+        .tbl-run {{ padding:4px 8px; font-size:12px; flex:0 0 auto; }}
 
         footer {{ color:var(--text-faint); opacity:1; }}
 
         .notification {{ background:var(--surface-2); border:1px solid var(--border-strong); color:var(--text); }}
         .notification.success {{ background:var(--surface-2); border-color:color-mix(in srgb,var(--green) 50%, transparent); }}
-        .notification.error {{ background:var(--surface-2); border-color:#ef6e6e; }}
+        .notification.error {{ background:var(--surface-2); border-color:var(--danger); }}
         .notification.info {{ background:var(--surface-2); border-color:var(--accent); }}
 
         .toggle-switch {{ background:var(--surface-3); }}
@@ -2435,7 +3046,7 @@ def generate_html(projects: List[Dict]) -> str:
             padding:6px 12px; border-radius:999px; font-size:12.5px; font-weight:600; cursor:pointer;
             display:inline-flex; align-items:center; gap:6px; transition:all .15s; }}
         .fchip:hover {{ color:var(--text); border-color:var(--border-strong); }}
-        .fchip.active {{ background:var(--text); color:#0a0a0b; border-color:var(--text); }}
+        .fchip.active {{ background:var(--text); color:var(--on-fchip); border-color:var(--text); }}
         .fchip-count {{ font-size:10.5px; opacity:.65; }}
         .sort-control {{ display:flex; align-items:center; gap:8px; color:var(--text-faint); font-size:12.5px; }}
         .sort-control select {{ background:var(--surface); border:1px solid var(--border); color:var(--text);
@@ -2449,21 +3060,21 @@ def generate_html(projects: List[Dict]) -> str:
         /* ===== Git status pills ===== */
         .gitline {{ display:flex; flex-wrap:wrap; gap:4px; margin-top:6px; }}
         .git-pill {{ font-size:10px; font-weight:600; padding:2px 6px; border-radius:5px;
-            background:var(--surface-3); color:var(--text-dim); border:1px solid var(--border);
+            background:var(--git-pill-bg); color:var(--text-dim); border:1px solid var(--border);
             font-family:ui-monospace,SFMono-Regular,Menlo,monospace; white-space:nowrap; }}
         .git-pill.branch {{ color:var(--text); }}
-        .git-pill.ahead {{ color:#7dd3a8; border-color:rgba(62,207,142,.35); }}
-        .git-pill.behind {{ color:#e0a35e; border-color:rgba(224,163,94,.35); }}
-        .git-pill.dirty {{ color:#efb06e; border-color:rgba(224,163,94,.4); }}
+        .git-pill.ahead {{ color:var(--git-ahead); border-color:color-mix(in srgb,var(--git-ahead) 38%, transparent); }}
+        .git-pill.behind {{ color:var(--git-behind); border-color:color-mix(in srgb,var(--git-behind) 38%, transparent); }}
+        .git-pill.dirty {{ color:var(--git-dirty); border-color:color-mix(in srgb,var(--git-dirty) 42%, transparent); }}
         .git-pill.clean {{ color:var(--green); }}
-        .git-pill.pub {{ color:#7dd3a8; }}
-        .git-pill.priv {{ color:#e6c45e; }}
+        .git-pill.pub {{ color:var(--git-pub); }}
+        .git-pill.priv {{ color:var(--git-priv); }}
         .git-pill.no-remote, .git-pill.files {{ color:var(--text-faint); }}
         .git-pill.date {{ color:var(--text-faint); }}
         .gitline.not-repo {{ opacity:.85; }}
 
         /* Manage button (top-right, beside pin) */
-        .manage-btn {{ position:absolute; top:6px; right:36px; background:rgba(0,0,0,.6);
+        .manage-btn {{ position:absolute; top:6px; right:36px; background:var(--overlay-pill-bg);
             border:1px solid var(--border); border-radius:50%; width:26px; height:26px; cursor:pointer;
             opacity:0; transition:opacity .18s,transform .18s; font-size:12px; color:var(--text-dim);
             display:flex; align-items:center; justify-content:center; }}
@@ -2478,12 +3089,12 @@ def generate_html(projects: List[Dict]) -> str:
         .feed-branches ul {{ margin:6px 0 0 18px; }}
         .feed-branches li {{ margin:2px 0; }}
         .feed-branches .b-sync {{ color:var(--text-faint); font-family:ui-monospace,Menlo,monospace; }}
-        .feed-branches .b-gone {{ color:#e0a35e; }} .feed-branches .b-ok {{ color:var(--green); }}
+        .feed-branches .b-gone {{ color:var(--git-behind); }} .feed-branches .b-ok {{ color:var(--green); }}
         .feed-branches .b-noup {{ color:var(--text-faint); }}
         .td-mono {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; }}
 
         /* ===== Manage modal ===== */
-        .modal-overlay {{ position:fixed; inset:0; background:rgba(0,0,0,.6); backdrop-filter:blur(3px);
+        .modal-overlay {{ position:fixed; inset:0; background:var(--modal-backdrop); backdrop-filter:blur(3px);
             display:none; align-items:center; justify-content:center; z-index:2000; padding:20px; }}
         .modal-overlay.open {{ display:flex; }}
         .modal {{ background:var(--surface); border:1px solid var(--border-strong); border-radius:16px;
@@ -2506,9 +3117,9 @@ def generate_html(projects: List[Dict]) -> str:
             padding:8px 13px; border-radius:9px; font-size:13px; font-weight:600; cursor:pointer;
             display:inline-flex; align-items:center; gap:7px; }}
         .qbtn:hover {{ background:var(--surface-3); }}
-        .qbtn.primary {{ background:var(--green); color:#0a0a0b; border-color:var(--green); }}
+        .qbtn.primary {{ background:var(--green); color:var(--on-accent); border-color:var(--green); }}
         .qbtn.primary:hover {{ background:var(--green-strong); }}
-        .qbtn.accent {{ background:var(--accent); color:#0a0a0b; border-color:var(--accent); }}
+        .qbtn.accent {{ background:var(--accent); color:var(--on-accent); border-color:var(--accent); }}
         .form-grid {{ display:grid; grid-template-columns:120px 1fr; gap:10px 14px; align-items:center; }}
         .form-grid label {{ font-size:13px; color:var(--text-dim); }}
         .form-grid input, .form-grid select, .form-grid textarea {{
@@ -2525,19 +3136,19 @@ def generate_html(projects: List[Dict]) -> str:
 
         /* ===== Port pills + Ports overview ===== */
         .port-pill {{ font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:10px;
-            font-weight:700; padding:2px 6px; border-radius:5px; background:rgba(0,0,0,.6);
+            font-weight:700; padding:2px 6px; border-radius:5px; background:var(--overlay-pill-bg);
             border:1px solid var(--border); color:var(--text-dim); white-space:nowrap; }}
-        .port-pill.designated {{ color:var(--accent); border-color:rgba(110,168,254,.4); }}
+        .port-pill.designated {{ color:var(--accent); border-color:color-mix(in srgb,var(--accent) 42%, transparent); }}
         .port-pill.auto {{ color:var(--text-faint); }}
-        .port-pill.conflict {{ color:#0a0a0b; background:#ef6e6e; border-color:#ef6e6e; }}
-        .port-pill.running {{ color:#0a0a0b; background:var(--green); border-color:var(--green); }}
+        .port-pill.conflict {{ color:var(--on-accent); background:var(--danger); border-color:var(--danger); }}
+        .port-pill.running {{ color:var(--on-accent); background:var(--green); border-color:var(--green); }}
         .feed-head .port-pill {{ margin-left:auto; }}
-        .td-port .port-pill {{ background:var(--surface-2); }}
+        .td-port .port-pill:not(.conflict):not(.running) {{ background:var(--surface-2); }}
 
         /* ===== Shutdown + legend buttons ===== */
         .shutdown-btn {{ border:1px solid var(--border); background:var(--surface); color:var(--text-faint);
             border-radius:10px; padding:7px 12px; font-size:12.5px; font-weight:600; cursor:pointer; }}
-        .shutdown-btn:hover {{ border-color:#ef6e6e; color:#ef6e6e; }}
+        .shutdown-btn:hover {{ border-color:var(--danger); color:var(--danger); }}
         .legend-btn {{ border:1px solid var(--border); background:var(--surface); color:var(--text-dim);
             border-radius:10px; padding:9px 13px; font-size:13px; font-weight:600; cursor:pointer; }}
         .legend-btn:hover {{ color:var(--text); border-color:var(--border-strong); }}
@@ -2551,17 +3162,17 @@ def generate_html(projects: List[Dict]) -> str:
             letter-spacing:.05em; white-space:nowrap; }}
         .live-bar-items {{ display:flex; gap:8px; flex-wrap:wrap; flex:1; }}
         .live-server-chip {{ display:inline-flex; align-items:center; gap:8px;
-            background:rgba(0,0,0,.35); border:1px solid color-mix(in srgb,var(--green) 30%, transparent);
+            background:var(--chip-live-bg); border:1px solid color-mix(in srgb,var(--green) 30%, transparent);
             border-radius:8px; padding:5px 10px; font-size:13px; color:var(--text); }}
         .live-server-chip a {{ color:var(--green); text-decoration:none; font-family:ui-monospace,Menlo,monospace; font-size:12px; }}
         .live-server-chip a:hover {{ text-decoration:underline; }}
         .live-server-stop {{ border:none; background:none; color:var(--text-faint); cursor:pointer;
             font-size:14px; padding:0 2px; line-height:1; }}
-        .live-server-stop:hover {{ color:#ef6e6e; }}
-        .live-bar-stopall {{ border:1px solid color-mix(in srgb,#ef6e6e 50%, transparent);
-            background:rgba(239,110,110,.12); color:#ef6e6e; border-radius:8px;
+        .live-server-stop:hover {{ color:var(--danger); }}
+        .live-bar-stopall {{ border:1px solid color-mix(in srgb,var(--danger) 50%, transparent);
+            background:color-mix(in srgb,var(--danger) 12%, transparent); color:var(--danger); border-radius:8px;
             padding:5px 12px; font-size:12px; font-weight:600; cursor:pointer; white-space:nowrap; }}
-        .live-bar-stopall:hover {{ background:rgba(239,110,110,.25); }}
+        .live-bar-stopall:hover {{ background:color-mix(in srgb,var(--danger) 24%, transparent); }}
 
         /* ===== Legend panel ===== */
         .legend-panel {{ background:var(--surface); border:1px solid var(--border); border-radius:14px;
@@ -2583,7 +3194,7 @@ def generate_html(projects: List[Dict]) -> str:
             display:inline-flex; align-items:center; gap:6px; text-decoration:none; }}
         .port-overview-btn:hover {{ color:var(--text); border-color:var(--border-strong); }}
         .port-overview-btn .badge-dot {{ width:8px; height:8px; border-radius:50%; background:var(--green); display:none; }}
-        .port-overview-btn.has-conflict {{ border-color:#ef6e6e; color:#ef6e6e; }}
+        .port-overview-btn.has-conflict {{ border-color:var(--danger); color:var(--danger); }}
 
         .ports-table {{ width:100%; border-collapse:collapse; font-size:13px; }}
         .ports-table th {{ text-align:left; color:var(--text-faint); font-weight:600; font-size:11px;
@@ -2594,10 +3205,10 @@ def generate_html(projects: List[Dict]) -> str:
         .ports-table .p-proj {{ color:var(--text); }}
         .ports-table .p-proj .muted {{ color:var(--text-faint); }}
         .p-state {{ font-size:11px; font-weight:700; padding:2px 8px; border-radius:999px; }}
-        .p-state.listening {{ color:#0a0a0b; background:var(--green); }}
+        .p-state.listening {{ color:var(--on-accent); background:var(--green); }}
         .p-state.free {{ color:var(--text-faint); background:var(--surface-3); }}
-        .p-conflict {{ color:#ef6e6e; font-weight:700; font-size:11px; }}
-        .ports-row.is-conflict td {{ background:rgba(239,110,110,.08); }}
+        .p-conflict {{ color:var(--danger); font-weight:700; font-size:11px; }}
+        .ports-row.is-conflict td {{ background:color-mix(in srgb,var(--danger) 8%, transparent); }}
         .p-stop {{ border:1px solid var(--border-strong); background:var(--surface-2); color:var(--text);
             padding:4px 10px; border-radius:7px; font-size:12px; cursor:pointer; }}
         .p-stop:hover {{ background:var(--border-strong); }}
@@ -2609,8 +3220,8 @@ def generate_html(projects: List[Dict]) -> str:
         .has-no {{ color:var(--text-faint); }}
         .mini-gen {{ border:1px solid var(--border-strong); background:var(--surface-2); color:var(--text);
             border-radius:6px; padding:2px 8px; font-size:12px; cursor:pointer; }}
-        .mini-gen:hover {{ background:var(--accent); color:#0a0a0b; border-color:var(--accent); }}
-        .qbtn.gen {{ background:var(--accent-2); color:#0a0a0b; border-color:var(--accent-2); }}
+        .mini-gen:hover {{ background:var(--accent); color:var(--on-accent); border-color:var(--accent); }}
+        .qbtn.gen {{ background:var(--accent-2); color:var(--on-accent); border-color:var(--accent-2); }}
         .qbtn.gen:hover {{ filter:brightness(1.1); }}
         .qbtn:disabled {{ opacity:.55; cursor:wait; }}
         .action-btn.pub-btn {{ background:#7c6af7; color:#fff; }}
@@ -2629,7 +3240,7 @@ def generate_html(projects: List[Dict]) -> str:
         .publish-log {{ margin:4px 0 0; padding-left:18px; font-size:12px; color:var(--text-dim); }}
         .publish-log .ok {{ color:var(--green); }}
         .publish-log .skip {{ color:var(--text-faint); }}
-        .publish-log .err {{ color:#ef6e6e; }}
+        .publish-log .err {{ color:var(--danger); }}
         .commit-opts {{ display:flex; flex-direction:column; gap:8px; }}
         .commit-files-head {{ display:flex; justify-content:space-between; align-items:center;
             font-size:12px; color:var(--text-faint); margin-top:4px; }}
@@ -2642,6 +3253,26 @@ def generate_html(projects: List[Dict]) -> str:
         .commit-xy.untracked {{ color:var(--green); }}
         .action-btn.sync-btn {{ background:#3d8b6e; color:#fff; }}
         .action-btn.sync-btn:hover {{ filter:brightness(1.1); }}
+        .action-btn.live-btn {{ background:var(--accent); color:var(--on-accent); text-decoration:none; display:inline-flex; align-items:center; justify-content:center; }}
+        .action-btn.live-btn:hover {{ filter:brightness(1.1); }}
+        .git-pill.live-link {{ color:var(--accent); background:color-mix(in srgb,var(--accent) 14%, transparent); border:1px solid color-mix(in srgb,var(--accent) 35%, transparent); text-decoration:none; font-weight:600; cursor:pointer; }}
+        .git-pill.live-link:hover {{ background:color-mix(in srgb,var(--accent) 26%, transparent); text-decoration:none; }}
+        .git-pill.stale {{ color:var(--text-faint); background:rgba(255,255,255,.04); border:1px dashed var(--border); }}
+        .git-pill.agent-count {{ color:#d8b4fe; background:rgba(192,132,252,.14); }}
+        .stale-toggle {{ display:inline-flex; align-items:center; gap:5px; user-select:none; }}
+        .stale-toggle input {{ width:auto; margin:0; accent-color:var(--c-agents); cursor:pointer; }}
+        .agent-wt-list {{ margin-top:6px; font-size:11.5px; color:var(--text-dim); }}
+        .agent-wt-list summary {{ cursor:pointer; color:#d8b4fe; font-weight:600; user-select:none; list-style:none; }}
+        .agent-wt-list summary::-webkit-details-marker {{ display:none; }}
+        .agent-wt-list summary::after {{ content:' ▾'; opacity:.7; }}
+        .agent-wt-list[open] summary::after {{ content:' ▴'; }}
+        .agent-wt-list ul {{ list-style:none; margin:5px 0 0; padding:0; display:flex; flex-direction:column; gap:3px; max-height:130px; overflow:auto; }}
+        .agent-wt-list li {{ display:flex; align-items:center; gap:4px; }}
+        .agent-wt-list .wt-open {{ flex:1; display:flex; justify-content:space-between; align-items:center; gap:6px; background:var(--surface-2); border:1px solid var(--border); color:var(--text-dim); border-radius:6px; padding:3px 7px; font-size:11px; font-family:ui-monospace,Menlo,monospace; cursor:pointer; text-align:left; min-width:0; }}
+        .agent-wt-list .wt-open:hover {{ border-color:var(--accent); color:var(--text); }}
+        .agent-wt-list .wt-name {{ overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }}
+        .agent-wt-list .wt-age {{ color:var(--text-faint); flex-shrink:0; font-size:10px; }}
+        .agent-wt-list .wt-run {{ background:var(--green); color:#0a0a0b; border:none; border-radius:5px; padding:3px 6px; font-size:10px; font-weight:700; cursor:pointer; flex-shrink:0; }}
     </style>
 </head>
 <body>
@@ -2654,6 +3285,7 @@ def generate_html(projects: List[Dict]) -> str:
                     </div>
                     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
                         {header_right}
+                        {theme_switcher_html}
                     </div>
                 </div>
                 <div class="controls">
@@ -2709,9 +3341,9 @@ def generate_html(projects: List[Dict]) -> str:
                     </div>
                     <div class="legend-section">
                         <div class="legend-title">Card actions</div>
-                        <div class="legend-row"><b>Click</b> → Open project in a new Cursor window</div>
+                        <div class="legend-row"><b>Click</b> → Open project in a new <span class="active-editor-name">Antigravity IDE</span> window</div>
                         <div class="legend-row"><b>▶ Run</b> → Start dev server + open in Chrome</div>
-                        <div class="legend-row"><b>🚀 Both</b> → Open in Cursor + start server + Chrome</div>
+                        <div class="legend-row"><b>🚀 Both</b> → Open in <span class="active-editor-name">Antigravity IDE</span> + start server + Chrome</div>
                         <div class="legend-row"><b>⚙ Manage</b> → Edit catalogue, publish to GitHub, capture screenshot</div>
                         <div class="legend-row"><b>🐙 Publish</b> → git + catalogue + screenshot + GitHub (Pages optional)</div>
                         <div class="legend-row"><b>⬆ Commit</b> → Add, commit, and push uncommitted files</div>
@@ -2725,6 +3357,7 @@ def generate_html(projects: List[Dict]) -> str:
                     <span class="filter-row-label">Location</span>
                     <div class="filter-chips loc-chips">{filter_chips_html}</div>
                 </div>
+                {vis_filters_block}
                 {group_filters_block}
             </div>
 
@@ -2775,7 +3408,8 @@ def generate_html(projects: List[Dict]) -> str:
                 <div class="modal-section">
                     <h3>Open</h3>
                     <div class="quick-actions">
-                        <button class="qbtn" onclick="mgOpenCursor()">📂 Open in Cursor</button>
+                        <button class="qbtn accent" onclick="mgOpenEditor('antigravity')">⚡ Open in Antigravity IDE</button>
+                        <button class="qbtn" onclick="mgOpenEditor('cursor')">📂 Open in Cursor</button>
                         <button class="qbtn" id="mgReadmeBtn" onclick="mgOpenReadme()">📖 Open README</button>
                         <button class="qbtn primary" id="mgRunBtn" onclick="mgRun()" style="display:none">▶ Open webpage / server</button>
                     </div>
@@ -2969,6 +3603,7 @@ def generate_html(projects: List[Dict]) -> str:
                 const el = document.getElementById('view-' + v);
                 if (el) el.style.display = (v === name) ? '' : 'none';
             }});
+            document.body.classList.toggle('view-table', name === 'table');
             document.querySelectorAll('.view-btn').forEach(b =>
                 b.classList.toggle('active', b.getAttribute('data-view') === name));
             try {{ localStorage.setItem('dashboardView', name); }} catch (e) {{}}
@@ -3011,10 +3646,23 @@ def generate_html(projects: List[Dict]) -> str:
         }}
         
         let locFilter = 'all';
+        let visFilter = 'all';
         let groupFilter = 'all';
+        let showStaleAgents = false;
         function setFilter(btn, filter) {{
             locFilter = filter;
-            document.querySelectorAll('.loc-chips .fchip').forEach(b => b.classList.toggle('active', b === btn));
+            document.querySelectorAll('.loc-chips .fchip:not(.stale-toggle)').forEach(b => b.classList.toggle('active', b === btn));
+            applyFilters();
+        }}
+        function setVisFilter(btn, filter) {{
+            visFilter = filter;
+            document.querySelectorAll('.vis-chips .fchip').forEach(b => b.classList.toggle('active', b === btn));
+            applyFilters();
+        }}
+        function toggleStaleAgents(show) {{
+            showStaleAgents = !!show;
+            const lbl = document.querySelector('.stale-toggle');
+            if (lbl) lbl.classList.toggle('active', showStaleAgents);
             applyFilters();
         }}
         function setGroupFilter(btn, filter) {{
@@ -3029,8 +3677,14 @@ def generate_html(projects: List[Dict]) -> str:
                 else if (locFilter === '__pinned') locOk = el.getAttribute('data-pinned') === 'true';
                 else if (locFilter === '__local') locOk = el.getAttribute('data-source') !== 'github';
                 else locOk = el.getAttribute('data-category') === locFilter;
+                const vis = el.getAttribute('data-visibility') || 'local';
+                let visOk;
+                if (visFilter === 'all') visOk = true;
+                else if (visFilter === 'public') visOk = vis === 'public';
+                else visOk = vis !== 'public';
                 const groupOk = groupFilter === 'all' || el.getAttribute('data-group') === groupFilter;
-                el.classList.toggle('filter-hidden', !(locOk && groupOk));
+                const staleOk = showStaleAgents || el.getAttribute('data-stale') !== 'true';
+                el.classList.toggle('filter-hidden', !(locOk && visOk && groupOk && staleOk));
             }});
             applyRowVisibility();
         }}
@@ -3112,17 +3766,67 @@ def generate_html(projects: List[Dict]) -> str:
             document.getElementById('manageModal').classList.add('open');
         }}
         
-        function mgOpenCursor() {{
-            if (!mgPath) return;
-            if (isLocalServer) fetch('/open-in-cursor?path=' + encodeURIComponent(mgPath) + '&new=true');
-            showNotification('Opening in Cursor', 'success');
+        const EDITORS = {{
+            antigravity: {{ id: 'antigravity', label: 'Antigravity IDE', scheme: 'antigravity-ide' }},
+            cursor: {{ id: 'cursor', label: 'Cursor', scheme: 'cursor' }},
+        }};
+        let activeEditor = 'antigravity';
+        try {{
+            const savedEd = localStorage.getItem('preferredEditor');
+            if (savedEd && EDITORS[savedEd]) activeEditor = savedEd;
+        }} catch (e) {{}}
+
+        function editorLabel(ed) {{
+            return (EDITORS[ed || activeEditor] || EDITORS.antigravity).label;
         }}
+        function editorScheme(ed) {{
+            return (EDITORS[ed || activeEditor] || EDITORS.antigravity).scheme;
+        }}
+        function setEditor(ed, opts) {{
+            if (!EDITORS[ed]) return;
+            activeEditor = ed;
+            try {{ localStorage.setItem('preferredEditor', ed); }} catch (e) {{}}
+            document.querySelectorAll('.editor-btn').forEach(b =>
+                b.classList.toggle('active', b.getAttribute('data-editor') === ed));
+            const label = editorLabel(ed);
+            document.querySelectorAll('.open-btn').forEach(b => {{
+                b.textContent = 'Open in ' + label;
+            }});
+            document.querySelectorAll('.active-editor-name').forEach(el => {{
+                el.textContent = label;
+            }});
+            const np = document.getElementById('newProjBtn');
+            if (np) np.title = 'Create a new folder in ~ and open it in ' + label;
+            if (!opts || !opts.silent) {{
+                showNotification('Default IDE: ' + label, 'info');
+            }}
+        }}
+
+        function mgOpenEditor(ed) {{
+            if (!mgPath) return;
+            const target = ed || activeEditor;
+            const label = editorLabel(target);
+            if (isLocalServer) {{
+                fetch('/open-in-editor?path=' + encodeURIComponent(mgPath) + '&editor=' + encodeURIComponent(target) + '&new=true')
+                    .then(r => r.json().then(d => ({{ok: r.ok, d}})).catch(() => ({{ok: r.ok, d: {{}}}})))
+                    .then(({{ok, d}}) => ok
+                        ? showNotification('Opening in ' + label, 'success')
+                        : showNotification(d.message || ('Error opening ' + label), 'error'))
+                    .catch(() => showNotification('Server error', 'error'));
+            }} else {{
+                const link = document.createElement('a');
+                link.href = editorScheme(target) + '://file/' + mgPath;
+                link.click();
+                showNotification('Opening in ' + label, 'success');
+            }}
+        }}
+        function mgOpenCursor() {{ mgOpenEditor('cursor'); }}
         function mgOpenReadme() {{ mgOpenFile('README.md'); }}
         function mgOpenFile(f) {{
             if (!isLocalServer) {{ showNotification('Run server.py for this', 'info'); return; }}
-            fetch('/open-file?path=' + encodeURIComponent(mgPath) + '&file=' + encodeURIComponent(f))
+            fetch('/open-file?path=' + encodeURIComponent(mgPath) + '&file=' + encodeURIComponent(f) + '&editor=' + encodeURIComponent(activeEditor))
                 .then(r => r.json())
-                .then(d => showNotification(d.status === 'ok' ? ('Opened ' + f) : (d.message || 'Not found'),
+                .then(d => showNotification(d.status === 'ok' ? ('Opened ' + f + ' in ' + editorLabel()) : (d.message || 'Not found'),
                                             d.status === 'ok' ? 'success' : 'error'))
                 .catch(() => showNotification('Error', 'error'));
         }}
@@ -3739,7 +4443,7 @@ def generate_html(projects: List[Dict]) -> str:
             if (event) {{ event.preventDefault(); event.stopPropagation(); }}
             if (!isLocalServer) {{ showNotification('Run server.py to clone', 'info'); return; }}
             showNotification('Cloning ' + name + ' into ~/' + name + '…', 'info');
-            fetch('/clone-repo?url=' + encodeURIComponent(cloneUrl) + '&name=' + encodeURIComponent(name))
+            fetch('/clone-repo?url=' + encodeURIComponent(cloneUrl) + '&name=' + encodeURIComponent(name) + '&editor=' + encodeURIComponent(activeEditor))
                 .then(r => r.json()).then(d => {{
                     showNotification(d.status === 'ok' ? (d.message || 'Cloned') : (d.message || 'Clone failed'),
                                      d.status === 'ok' ? 'success' : 'error');
@@ -3750,7 +4454,7 @@ def generate_html(projects: List[Dict]) -> str:
             if (event) {{ event.preventDefault(); event.stopPropagation(); }}
             if (!isLocalServer) {{ showNotification('Run server.py to clone', 'info'); return; }}
             showNotification('Cloning ' + name + ' + generating catalogue/screenshot… (may take a moment)', 'info');
-            fetch('/clone-repo?setup=1&url=' + encodeURIComponent(cloneUrl) + '&name=' + encodeURIComponent(name))
+            fetch('/clone-repo?setup=1&url=' + encodeURIComponent(cloneUrl) + '&name=' + encodeURIComponent(name) + '&editor=' + encodeURIComponent(activeEditor))
                 .then(r => r.json()).then(d => {{
                     showNotification(d.status === 'ok' ? (d.message || 'Cloned + set up') : (d.message || 'Failed'),
                                      d.status === 'ok' ? 'success' : 'error');
@@ -3765,9 +4469,9 @@ def generate_html(projects: List[Dict]) -> str:
             const clean = name.trim();
             if (!clean) return;
             showNotification('Creating ~/' + clean + '…', 'info');
-            fetch('/new-project?name=' + encodeURIComponent(clean)).then(r => r.json()).then(d => {{
+            fetch('/new-project?name=' + encodeURIComponent(clean) + '&editor=' + encodeURIComponent(activeEditor)).then(r => r.json()).then(d => {{
                 if (d.status === 'ok') {{
-                    showNotification('Created ' + d.path + ' — opening in Cursor', 'success');
+                    showNotification(d.message || ('Created ' + d.path + ' — opening in ' + editorLabel()), 'success');
                 }} else {{
                     showNotification(d.message || 'Could not create project', 'error');
                 }}
@@ -3791,6 +4495,40 @@ def generate_html(projects: List[Dict]) -> str:
         
         document.addEventListener('keydown', e => {{ if (e.key === 'Escape') {{ closeManage(); closePorts(); }} }});
         
+        let themePref = document.documentElement.getAttribute('data-theme-pref') || 'auto';
+        const themeMedia = window.matchMedia ? window.matchMedia('(prefers-color-scheme: light)') : null;
+
+        function resolveTheme(pref) {{
+            if (pref === 'light' || pref === 'dark') return pref;
+            return (themeMedia && themeMedia.matches) ? 'light' : 'dark';
+        }}
+
+        function applyTheme(pref) {{
+            themePref = (pref === 'light' || pref === 'dark') ? pref : 'auto';
+            const resolved = resolveTheme(themePref);
+            document.documentElement.setAttribute('data-theme', resolved);
+            document.documentElement.setAttribute('data-theme-pref', themePref);
+            const meta = document.querySelector('meta[name="theme-color"]');
+            if (meta) meta.setAttribute('content', resolved === 'light' ? '#f4f5f8' : '#0a0a0b');
+            document.querySelectorAll('.theme-btn').forEach(b =>
+                b.classList.toggle('active', b.getAttribute('data-theme-pref') === themePref));
+            return resolved;
+        }}
+
+        function setTheme(pref) {{
+            const next = (pref === 'light' || pref === 'dark') ? pref : 'auto';
+            try {{ localStorage.setItem('dashboardTheme', next); }} catch (e) {{}}
+            const resolved = applyTheme(next);
+            const label = next === 'auto' ? ('System (' + resolved + ')') : (next[0].toUpperCase() + next.slice(1) + ' mode');
+            showNotification('Theme: ' + label, 'info');
+        }}
+
+        if (themeMedia) {{
+            const onSystemThemeChange = () => {{ if (themePref === 'auto') applyTheme('auto'); }};
+            if (themeMedia.addEventListener) themeMedia.addEventListener('change', onSystemThemeChange);
+            else if (themeMedia.addListener) themeMedia.addListener(onSystemThemeChange);
+        }}
+
         (function() {{
             let v = PUBLIC_PAGE ? 'grid' : (HAS_GROUP_ROWS ? 'rows' : 'grid');
             const h = (location.hash || '').replace('#', '');
@@ -3805,6 +4543,9 @@ def generate_html(projects: List[Dict]) -> str:
                 }} catch (e) {{}}
             }}
             switchView(v);
+            setEditor(activeEditor, {{ silent: true }});
+            applyTheme(themePref);
+            applyFilters();
         }})();
 
         (function initRowDrag() {{
@@ -3890,21 +4631,23 @@ def generate_html(projects: List[Dict]) -> str:
             }});
         }})();
         
-        function openProject(path, event) {{
+        function openProject(path, event, editorOverride) {{
             event.preventDefault();
             event.stopPropagation();
+            const ed = editorOverride || activeEditor;
+            const label = editorLabel(ed);
             if (isLocalServer) {{
-                fetch('/open-in-cursor?path=' + encodeURIComponent(path) + '&new=true')
+                fetch('/open-in-editor?path=' + encodeURIComponent(path) + '&editor=' + encodeURIComponent(ed) + '&new=true')
                     .then(r => r.json().then(d => ({{ok: r.ok, d}})).catch(() => ({{ok: r.ok, d: {{}}}})))
                     .then(({{ok, d}}) => ok
-                        ? showNotification('Opening: ' + path.split('/').pop(), 'success')
-                        : showNotification(d.message || 'Error opening Cursor', 'error'))
+                        ? showNotification('Opening in ' + label + ': ' + path.split('/').pop(), 'success')
+                        : showNotification(d.message || ('Error opening ' + label), 'error'))
                     .catch(() => showNotification('Server error', 'error'));
             }} else {{
                 const link = document.createElement('a');
-                link.href = 'cursor://file/' + path;
+                link.href = editorScheme(ed) + '://file/' + path;
                 link.click();
-                showNotification('Opening: ' + path.split('/').pop(), 'success');
+                showNotification('Opening in ' + label + ': ' + path.split('/').pop(), 'success');
             }}
         }}
         
@@ -3935,23 +4678,25 @@ def generate_html(projects: List[Dict]) -> str:
             event.preventDefault();
             event.stopPropagation();
             const name = path.split('/').pop();
+            const ed = activeEditor;
+            const label = editorLabel(ed);
             if (!isLocalServer) {{
-                // Fall back to just opening Cursor via the URL scheme.
+                // Fall back to just opening the IDE via its URL scheme.
                 const link = document.createElement('a');
-                link.href = 'cursor://file/' + path;
+                link.href = editorScheme(ed) + '://file/' + path;
                 link.click();
-                showNotification('Opened in Cursor (run server.py to also launch app)', 'info');
+                showNotification('Opened in ' + label + ' (run server.py to also launch app)', 'info');
                 return;
             }}
-            // Always a new Cursor window so this launcher workspace stays put.
-            showNotification('Opening ' + name + ' in Cursor + app → Chrome', 'info');
-            fetch('/open-both?path=' + encodeURIComponent(path) + '&new=true')
+            // Always a new window so this launcher workspace stays put.
+            showNotification('Opening ' + name + ' in ' + label + ' + app → Chrome', 'info');
+            fetch('/open-both?path=' + encodeURIComponent(path) + '&editor=' + encodeURIComponent(ed) + '&new=true')
                 .then(r => r.json())
                 .then(data => {{
                     if (data.url) {{
-                        showNotification('Cursor opened, app running ' + data.url + ' → Chrome', 'success');
+                        showNotification(label + ' opened, app running ' + data.url + ' → Chrome', 'success');
                     }} else {{
-                        showNotification('Opened in Cursor (no server to run)', 'info');
+                        showNotification('Opened in ' + label + ' (no server to run)', 'info');
                     }}
                 }})
                 .catch(() => showNotification('Server error', 'error'));
@@ -4081,7 +4826,7 @@ def generate_html(projects: List[Dict]) -> str:
             if (!isLocalServer) {{ showNotification('Not running as a server', 'info'); return; }}
             if (!confirm('Stop the Project Launcher server?')) return;
             fetch('/shutdown').then(() => {{
-                document.body.innerHTML = '<div style="font-family:-apple-system,sans-serif;background:#0a0a0b;color:#f5f5f6;height:100vh;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:16px"><h2>Server stopped</h2><p style="color:#7c7c87">Run <code>python3 server.py</code> in the cursor-launcher folder to restart.</p></div>';
+                document.body.innerHTML = '<div style="font-family:-apple-system,sans-serif;background:var(--bg);color:var(--text);height:100vh;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:16px"><h2>Server stopped</h2><p style="color:var(--text-faint)">Run <code>python3 server.py</code> in the cursor-launcher folder to restart.</p></div>';
             }}).catch(() => {{}});
         }}
 
@@ -4185,9 +4930,13 @@ def main(argv=None):
         with_catalogue = [p for p in projects if p['has_catalogue']]
         cursor_recent = [p for p in projects if p['cursor_recent_idx'] is not None]
 
+        agent_groups = [p for p in projects if p['category'] == 'AGENTS']
+        active_agents = sum(1 for p in agent_groups if not p.get('is_stale'))
+        stale_agents = len(agent_groups) - active_agents
         print(f"📌 {len(pinned)} pinned")
         print(f"📋 {len(with_catalogue)} with catalogue.json")
-        print(f"🕐 {len(cursor_recent)} in Cursor's recent")
+        print(f"🕐 {len(cursor_recent)} in IDE recent")
+        print(f"🤖 {len(agent_groups)} agent groups ({active_agents} active, {stale_agents} stale)")
 
     print("📝 Generating HTML dashboard...")
     html = generate_html(projects)
@@ -4223,7 +4972,7 @@ def main(argv=None):
         cat = p['category']
         by_cat[cat] = by_cat.get(cat, 0) + 1
     
-    for cat in MAIN_CATEGORIES + ["OTHER"]:
+    for cat in MAIN_CATEGORIES + ["OTHER", "HOME", "AGENTS"]:
         if cat in by_cat:
             print(f"   {cat}: {by_cat[cat]}")
 
