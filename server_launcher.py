@@ -153,6 +153,18 @@ def _resolve_static(port: int, env: dict) -> str:
     return f'"{PY}" -m http.server {port}'
 
 
+def _needs_npm_install(p: Path) -> bool:
+    """Return True if package.json declares dependencies but node_modules is missing."""
+    pkg = p / "package.json"
+    if not pkg.exists() or (p / "node_modules").exists():
+        return False
+    try:
+        data = json.loads(pkg.read_text(encoding="utf-8"))
+        return bool(data.get("dependencies") or data.get("devDependencies"))
+    except Exception:
+        return False
+
+
 def _resolve_node(p: Path, port):
     is_vite = any(
         (p / f).exists()
@@ -342,17 +354,24 @@ def start_server(project_path) -> dict:
     log_path = LOG_DIR / f"{safe}.log"
 
     env = _build_env()
+    if info.get("type") == "node" and info.get("port"):
+        env.setdefault("PORT", str(info["port"]))
+
+    run_cmd = info["cmd"]
+    if info.get("type") == "node" and _needs_npm_install(Path(path)):
+        run_cmd = f"npm install && {run_cmd}"
+
     log_f = open(log_path, "ab")
     log_f.write(
         f"\n=== {info['type']} server for {path} at {datetime.now().isoformat()} ===\n"
-        f"$ {info['cmd']}\n".encode()
+        f"$ {run_cmd}\n".encode()
     )
     log_f.flush()
 
     # bash -c (NOT -lc): a login shell would re-source profiles and can shadow
     # the nvm node we just put on PATH with an old /usr/local/bin/node.
     proc = subprocess.Popen(
-        ["bash", "-c", info["cmd"]],
+        ["bash", "-c", run_cmd],
         cwd=path,
         env=env,
         stdout=log_f,

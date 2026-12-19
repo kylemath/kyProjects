@@ -327,10 +327,15 @@ def item_filter_attrs(project: Dict) -> str:
     stale = "true" if project.get("is_stale") else "false"
     raw_vis = str(((project.get("git") or {}).get("visibility") or "")).lower()
     vis = raw_vis if raw_vis in ("public", "private") else "local"
+    extra = ""
+    if not PUBLIC_MODE and project.get("path"):
+        extra += f' data-path="{html.escape(str(project["path"]), quote=True)}"'
+    if project.get("source") == "github" and project.get("id"):
+        extra += f' data-repo-name="{html.escape(str(project["id"]), quote=True)}"'
     return (
         f'data-category="{cat}" data-pinned="{pinned}" '
         f'data-source="{source}" data-group="{gid}" data-group-label="{glabel}" '
-        f'data-repo="{repo}" data-stale="{stale}" data-visibility="{vis}"'
+        f'data-repo="{repo}" data-stale="{stale}" data-visibility="{vis}"{extra}'
     )
 
 
@@ -1201,12 +1206,12 @@ def github_card_open_actions(project: Dict) -> str:
         if demo_url else ''
     )
     return (
-        f'<button class="action-btn clone-btn" onclick="cloneRepo(\'{clone_url}\', \'{name}\', event)" '
+        f'<button class="action-btn clone-btn" data-act="clone" onclick="cloneRepo(\'{clone_url}\', \'{name}\', event)" '
         f'title="Clone into ~/{name} and open in editor">⬇ Clone</button>'
-        f'<button class="action-btn gen-btn" onclick="cloneRepoSetup(\'{clone_url}\', \'{name}\', event)" '
+        f'<button class="action-btn gen-btn" data-act="setup" onclick="cloneRepoSetup(\'{clone_url}\', \'{name}\', event)" '
         f'title="Clone, then auto-generate catalogue.json + screenshot.png locally">⬇✨</button>'
         f'{live_btn}'
-        f'<button class="action-btn both-btn" onclick="openGithub(\'{html_url}\', event)" '
+        f'<button class="action-btn both-btn" data-act="github" onclick="openGithub(\'{html_url}\', event)" '
         f'title="Open on GitHub">↗</button>'
     )
 
@@ -1511,17 +1516,17 @@ def generate_card_html(project: Dict, compact: bool = False, show_category: bool
         missing_cat = not project.get('has_catalogue')
         missing_shot = (not project.get('screenshot_path')) and project.get('runnable')
         if missing_cat and missing_shot:
-            btns.append(f'<button class="action-btn gen-btn" onclick="autogenBoth(\'{escaped_path}\', event)" title="Auto-generate catalogue.json + screenshot.png">✨</button>')
+            btns.append(f'<button class="action-btn gen-btn" data-act="both" onclick="autogenBoth(\'{escaped_path}\', event)" title="Auto-generate catalogue.json + screenshot.png">✨</button>')
         else:
             if missing_cat:
-                btns.append(f'<button class="action-btn gen-btn" onclick="autogenCatalogue(\'{escaped_path}\', event)" title="Create catalogue.json">＋📋</button>')
+                btns.append(f'<button class="action-btn gen-btn" data-act="catalogue" onclick="autogenCatalogue(\'{escaped_path}\', event)" title="Create catalogue.json">＋📋</button>')
             if missing_shot:
-                btns.append(f'<button class="action-btn gen-btn" onclick="autogenScreenshot(\'{escaped_path}\', event)" title="Capture screenshot.png">📸</button>')
+                btns.append(f'<button class="action-btn gen-btn" data-act="screenshot" onclick="autogenScreenshot(\'{escaped_path}\', event)" title="Capture screenshot.png">📸</button>')
         git = project.get('git') or {}
         if git.get('is_repo') and git.get('uncommitted'):
-            btns.append(f'<button class="action-btn sync-btn" onclick="commitNow(\'{escaped_path}\', event)" title="Commit and push uncommitted files">⬆</button>')
+            btns.append(f'<button class="action-btn sync-btn" data-act="commit" onclick="commitNow(\'{escaped_path}\', event)" title="Commit and push uncommitted files">⬆</button>')
         if not git.get('has_remote'):
-            btns.append(f'<button class="action-btn pub-btn" onclick="publishNow(\'{escaped_path}\', event)" title="Publish to GitHub with recommended defaults">🐙</button>')
+            btns.append(f'<button class="action-btn pub-btn" data-act="publish" onclick="publishNow(\'{escaped_path}\', event)" title="Publish to GitHub with recommended defaults">🐙</button>')
         if btns:
             server_actions = '<div class="card-actions">' + ''.join(btns) + '</div>'
 
@@ -1741,17 +1746,17 @@ def generate_feed_card_html(project: Dict) -> str:
     missing_cat = not project.get('has_catalogue')
     missing_shot = (not project.get('screenshot_path')) and project.get('runnable')
     if missing_cat and missing_shot:
-        actions += f'<button class="action-btn gen-btn" onclick="autogenBoth(\'{escaped_path}\', event)" title="Auto-generate catalogue + screenshot">✨ Generate</button>'
+        actions += f'<button class="action-btn gen-btn" data-act="both" onclick="autogenBoth(\'{escaped_path}\', event)" title="Auto-generate catalogue + screenshot">✨ Generate</button>'
     else:
         if missing_cat:
-            actions += f'<button class="action-btn gen-btn" onclick="autogenCatalogue(\'{escaped_path}\', event)" title="Create catalogue.json">＋ Catalogue</button>'
+            actions += f'<button class="action-btn gen-btn" data-act="catalogue" onclick="autogenCatalogue(\'{escaped_path}\', event)" title="Create catalogue.json">＋ Catalogue</button>'
         if missing_shot:
-            actions += f'<button class="action-btn gen-btn" onclick="autogenScreenshot(\'{escaped_path}\', event)" title="Capture screenshot.png">📸 Screenshot</button>'
+            actions += f'<button class="action-btn gen-btn" data-act="screenshot" onclick="autogenScreenshot(\'{escaped_path}\', event)" title="Capture screenshot.png">📸 Screenshot</button>'
     git = project.get('git') or {}
     if git.get('is_repo') and git.get('uncommitted'):
-        actions += f'<button class="action-btn sync-btn" onclick="commitNow(\'{escaped_path}\', event)" title="Commit and push uncommitted files">⬆ Commit</button>'
+        actions += f'<button class="action-btn sync-btn" data-act="commit" onclick="commitNow(\'{escaped_path}\', event)" title="Commit and push uncommitted files">⬆ Commit</button>'
     if not git.get('has_remote'):
-        actions += f'<button class="action-btn pub-btn" onclick="publishNow(\'{escaped_path}\', event)" title="Publish to GitHub with recommended defaults">🐙 Publish</button>'
+        actions += f'<button class="action-btn pub-btn" data-act="publish" onclick="publishNow(\'{escaped_path}\', event)" title="Publish to GitHub with recommended defaults">🐙 Publish</button>'
 
     search_str = html.escape(
         f"{project['title']} {desc} {project.get('rel_path','')} "
@@ -3215,6 +3220,8 @@ def generate_html(projects: List[Dict]) -> str:
         .tbl-acts {{ display:inline-flex; align-items:center; gap:3px; vertical-align:middle; }}
         .td-run .action-btn, .tbl-run {{ display:inline-flex; vertical-align:middle; }}
         .tbl-run {{ padding:0; min-width:26px; width:26px; height:26px; font-size:12px; flex:0 0 auto; }}
+        .action-btn.is-disabled,
+        .action-btn:disabled,
         .td-run .action-btn.is-disabled,
         .td-run .action-btn:disabled {{
             background:var(--surface-2);
@@ -3224,11 +3231,31 @@ def generate_html(projects: List[Dict]) -> str:
             cursor:not-allowed;
             filter:grayscale(1);
             transform:none;
+            box-shadow:inset 0 1px 2px rgba(0,0,0,.22);
         }}
+        .action-btn.is-disabled:hover,
+        .action-btn:disabled:hover,
         .td-run .action-btn.is-disabled:hover,
         .td-run .action-btn:disabled:hover {{
             background:var(--surface-2);
             filter:grayscale(1);
+        }}
+        @keyframes btnBusyPulse {{
+            0%, 100% {{ opacity:.92; }}
+            50% {{ opacity:.45; }}
+        }}
+        .action-btn.is-busy, .mini-gen.is-busy, .pin-btn.is-busy {{
+            cursor:wait !important;
+            pointer-events:none;
+            animation:btnBusyPulse 1s ease-in-out infinite;
+        }}
+        @keyframes btnEarlyPress {{
+            0% {{ transform:scale(0.86); box-shadow:0 0 0 2px var(--green), inset 0 2px 4px rgba(0,0,0,.35); opacity:.95; filter:none; }}
+            65% {{ transform:scale(0.96); box-shadow:0 0 0 1px var(--green), inset 0 1px 3px rgba(0,0,0,.28); opacity:.75; filter:grayscale(.35); }}
+            100% {{ transform:none; box-shadow:inset 0 1px 2px rgba(0,0,0,.22); opacity:.4; filter:grayscale(1); }}
+        }}
+        .action-btn.just-done, .mini-gen.just-done {{
+            animation:btnEarlyPress .55s ease-out forwards;
         }}
 
         .table-col-bar {{ display:flex; align-items:center; gap:8px 14px; flex-wrap:wrap;
@@ -3998,49 +4025,57 @@ def generate_html(projects: List[Dict]) -> str:
             saveTableActs();
             applyTableActs();
         }}
-        function toggleActGuide() {{
+        function toggleActGuide(forceOpen) {{
             const el = document.getElementById('actGuide');
             const btn = document.getElementById('actGuideBtn');
             if (!el) return;
-            const open = el.style.display === 'none';
+            const open = (typeof forceOpen === 'boolean') ? forceOpen : (el.style.display === 'none');
             el.style.display = open ? '' : 'none';
             if (btn) {{
                 btn.setAttribute('aria-expanded', open ? 'true' : 'false');
                 btn.classList.toggle('active', open);
             }}
+            try {{ localStorage.setItem('dashboardActGuideOpen', open ? 'true' : 'false'); }} catch (e) {{}}
         }}
 
-        let sortState = {{ col: null, dir: 'asc' }};
-        function sortTable(col, type) {{
+        const TABLE_SORT_STORAGE = 'dashboardTableSort';
+        let sortState = {{ col: null, dir: 'asc', type: 'text' }};
+        function sortTable(col, type, forcedDir) {{
             const table = document.getElementById('dataTable');
             if (!table) return;
             const tbody = table.tBodies[0];
+            if (!tbody) return;
+            const ths = table.querySelectorAll('thead th');
+            if (typeof col !== 'number' || col < 0 || col >= ths.length) return;
             const rows = Array.from(tbody.querySelectorAll('tr'));
             // Numeric/date columns default to descending (most recent / largest
             // first); text columns default to ascending. Re-clicking toggles.
             let dir;
-            if (sortState.col === col) {{
+            if (forcedDir === 'asc' || forcedDir === 'desc') {{
+                dir = forcedDir;
+            }} else if (sortState.col === col) {{
                 dir = sortState.dir === 'asc' ? 'desc' : 'asc';
             }} else {{
                 dir = (type === 'num') ? 'desc' : 'asc';
             }}
-            sortState = {{ col, dir }};
+            sortState = {{ col, dir, type: type === 'num' ? 'num' : 'text' }};
+            try {{ localStorage.setItem(TABLE_SORT_STORAGE, JSON.stringify(sortState)); }} catch (e) {{}}
             rows.sort((a, b) => {{
                 const ac = a.children[col], bc = b.children[col];
                 let av, bv;
-                if (type === 'num') {{
-                    av = parseFloat(ac.getAttribute('data-sort') || '0');
-                    bv = parseFloat(bc.getAttribute('data-sort') || '0');
+                if (sortState.type === 'num') {{
+                    av = parseFloat((ac && ac.getAttribute('data-sort')) || '0');
+                    bv = parseFloat((bc && bc.getAttribute('data-sort')) || '0');
                 }} else {{
-                    av = (ac.textContent || '').trim().toLowerCase();
-                    bv = (bc.textContent || '').trim().toLowerCase();
+                    av = (ac && ac.hasAttribute('data-sort') ? ac.getAttribute('data-sort') : ((ac && ac.textContent) || '')).trim().toLowerCase();
+                    bv = (bc && bc.hasAttribute('data-sort') ? bc.getAttribute('data-sort') : ((bc && bc.textContent) || '')).trim().toLowerCase();
                 }}
                 if (av < bv) return dir === 'asc' ? -1 : 1;
                 if (av > bv) return dir === 'asc' ? 1 : -1;
                 return 0;
             }});
             rows.forEach(r => tbody.appendChild(r));
-            table.querySelectorAll('thead th').forEach((th, i) => {{
+            ths.forEach((th, i) => {{
                 th.classList.remove('sort-asc', 'sort-desc');
                 if (i === col) th.classList.add(dir === 'asc' ? 'sort-asc' : 'sort-desc');
             }});
@@ -4057,14 +4092,21 @@ def generate_html(projects: List[Dict]) -> str:
             }} catch (e) {{}}
             return true;
         }})();
-        let showStaleAgents = false;
+        let showStaleAgents = (function() {{
+            try {{
+                return localStorage.getItem('dashboardShowStaleAgents') === 'true';
+            }} catch (e) {{}}
+            return false;
+        }})();
         function setFilter(btn, filter) {{
             locFilter = filter;
+            try {{ localStorage.setItem('dashboardLocFilter', filter); }} catch (e) {{}}
             document.querySelectorAll('.loc-chips .fchip:not(.stale-toggle)').forEach(b => b.classList.toggle('active', b === btn));
             applyFilters();
         }}
         function setVisFilter(btn, filter) {{
             visFilter = filter;
+            try {{ localStorage.setItem('dashboardVisFilter', filter); }} catch (e) {{}}
             document.querySelectorAll('.vis-chips .fchip').forEach(b => b.classList.toggle('active', b === btn));
             applyFilters();
         }}
@@ -4079,12 +4121,16 @@ def generate_html(projects: List[Dict]) -> str:
         }}
         function toggleStaleAgents(show) {{
             showStaleAgents = !!show;
+            try {{ localStorage.setItem('dashboardShowStaleAgents', showStaleAgents ? 'true' : 'false'); }} catch (e) {{}}
             const lbl = document.querySelector('.stale-toggle:not(.agents-toggle)');
             if (lbl) lbl.classList.toggle('active', showStaleAgents);
+            const cb = document.getElementById('showStaleAgents');
+            if (cb) cb.checked = showStaleAgents;
             applyFilters();
         }}
         function setGroupFilter(btn, filter) {{
             groupFilter = filter;
+            try {{ localStorage.setItem('dashboardGroupFilter', filter); }} catch (e) {{}}
             document.querySelectorAll('.group-chips .fchip').forEach(b => b.classList.toggle('active', b === btn));
             applyFilters();
         }}
@@ -4117,6 +4163,9 @@ def generate_html(projects: List[Dict]) -> str:
         }}
         
         function sortGrid(mode) {{
+            try {{ localStorage.setItem('dashboardGridSort', mode); }} catch (e) {{}}
+            const sel = document.getElementById('sortSelect');
+            if (sel && sel.value !== mode) sel.value = mode;
             const grid = document.getElementById('cardGrid');
             if (!grid) return;
             const cards = Array.from(grid.querySelectorAll('.project-card'));
@@ -4314,6 +4363,7 @@ def generate_html(projects: List[Dict]) -> str:
                     const img = document.getElementById('mgShotPreview');
                     img.src = '/screenshot-file?path=' + encodeURIComponent(mgPath) + '&t=' + Date.now();
                     img.style.display = '';
+                    markProjectActionDone({{ path: mgPath, acts: ['screenshot'], tip: 'screenshot.png already present', shotDone: true }});
                     regenerateCards();
                 }} else showNotification(d.message || 'Capture failed', 'error');
             }}).catch(() => {{ btn.textContent = '📸 Capture small screenshot'; btn.disabled = false; showNotification('Error', 'error'); }});
@@ -4348,7 +4398,10 @@ def generate_html(projects: List[Dict]) -> str:
                 document.getElementById('mgSaveHint').textContent = d.status === 'ok' ? 'Saved ✓' : (d.message || 'Error');
                 showNotification(d.status === 'ok' ? 'catalogue.json saved' : 'Save failed',
                                  d.status === 'ok' ? 'success' : 'error');
-                if (d.status === 'ok') regenerateCards();
+                if (d.status === 'ok') {{
+                    markProjectActionDone({{ path: mgPath, acts: ['catalogue'], tip: 'catalogue.json already present', catDone: true }});
+                    regenerateCards();
+                }}
             }}).catch(() => showNotification('Error', 'error'));
         }}
         
@@ -4460,6 +4513,7 @@ def generate_html(projects: List[Dict]) -> str:
                     fillCatalogueForm(d.catalogue);
                     document.getElementById('mgSaveHint').textContent = 'Auto-filled & saved ✓';
                     showNotification('catalogue.json auto-generated', 'success');
+                    markProjectActionDone({{ path: mgPath, acts: ['catalogue'], tip: 'catalogue.json already present', catDone: true }});
                     regenerateCards();
                 }} else showNotification(d.message || 'Failed', 'error');
             }}).catch(() => showNotification('Error', 'error'));
@@ -4480,8 +4534,10 @@ def generate_html(projects: List[Dict]) -> str:
                     const img = document.getElementById('mgShotPreview');
                     img.src = '/screenshot-file?path=' + encodeURIComponent(mgPath) + '&t=' + Date.now();
                     img.style.display = '';
+                    markProjectActionDone({{ path: mgPath, acts: ['both', 'catalogue', 'screenshot'], tip: 'Already generated', catDone: true, shotDone: true }});
                     regenerateCards();
                 }} else if (d) {{
+                    markProjectActionDone({{ path: mgPath, acts: ['catalogue'], tip: 'catalogue.json already present', catDone: true }});
                     showNotification('Catalogue saved; screenshot skipped: ' + (d.message || ''), 'info');
                 }}
             }}).catch(() => {{
@@ -4629,6 +4685,13 @@ def generate_html(projects: List[Dict]) -> str:
                 renderPublishLog(d.steps || []);
                 if (d.status === 'ok') {{
                     showNotification(d.message || 'Published', 'success');
+                    markProjectActionDone({{
+                        path: path,
+                        acts: ['publish'],
+                        tip: 'Already on GitHub',
+                        publishDone: true,
+                        visibility: choices && choices.visibility,
+                    }});
                     fetch('/project-info?path=' + encodeURIComponent(path)).then(r => r.json()).then(info => {{
                         fillCatalogueForm(info.catalogue || {{}});
                         fillPublishFromPreview(info.publish);
@@ -4668,12 +4731,16 @@ def generate_html(projects: List[Dict]) -> str:
         function publishNow(path, event) {{
             if (event) {{ event.preventDefault(); event.stopPropagation(); }}
             if (!isLocalServer) {{ showNotification('Run server.py for this', 'info'); return; }}
+            const btn = getEventButton(event);
+            setBtnBusy(btn, true);
             fetch('/publish-preview?path=' + encodeURIComponent(path)).then(r => r.json()).then(pub => {{
                 if (!pub || pub.status !== 'ok') {{
+                    setBtnBusy(btn, false);
                     showNotification((pub && pub.message) || 'Cannot publish this folder', 'error');
                     return;
                 }}
                 if (pub.gh && !pub.gh.ok) {{
+                    setBtnBusy(btn, false);
                     showNotification(pub.gh.message || 'gh not ready', 'error');
                     return;
                 }}
@@ -4681,9 +4748,15 @@ def generate_html(projects: List[Dict]) -> str:
                 const vis = d.visibility || 'private';
                 const repo = d.repo_name || path.split('/').pop();
                 const pagesNote = d.pages ? ' with GitHub Pages' : '';
-                if (!confirm('Publish GitHub repo “' + repo + '” as ' + vis + pagesNote + ' using recommended defaults?')) return;
-                runPublish(path, {{ visibility: vis, pages: !!d.pages, repo_name: repo, defaults: true }}, null);
-            }}).catch(() => showNotification('Error', 'error'));
+                if (!confirm('Publish GitHub repo “' + repo + '” as ' + vis + pagesNote + ' using recommended defaults?')) {{
+                    setBtnBusy(btn, false);
+                    return;
+                }}
+                runPublish(path, {{ visibility: vis, pages: !!d.pages, repo_name: repo, defaults: true }}, null)
+                    .then(res => {{
+                        if (!res || res.status !== 'ok') setBtnBusy(btn, false);
+                    }});
+            }}).catch(() => {{ setBtnBusy(btn, false); showNotification('Error', 'error'); }});
         }}
 
         let mgGitTree = null;
@@ -4824,6 +4897,16 @@ def generate_html(projects: List[Dict]) -> str:
                 if (d.status === 'ok') {{
                     showNotification(d.message || 'Committed', 'success');
                     if (d.tree) fillCommitFromGit(d.tree);
+                    const isClean = !d.tree || !d.tree.dirty;
+                    if (isClean) {{
+                        markProjectActionDone({{
+                            path: path,
+                            acts: ['commit'],
+                            tip: 'No uncommitted changes',
+                            commitDone: true,
+                            pushed: !!(payload && payload.push),
+                        }});
+                    }}
                     regenerateCards();
                 }} else showNotification(d.message || 'Commit failed', 'error');
                 return d;
@@ -4854,21 +4937,119 @@ def generate_html(projects: List[Dict]) -> str:
         function commitNow(path, event) {{
             if (event) {{ event.preventDefault(); event.stopPropagation(); }}
             if (!isLocalServer) {{ showNotification('Run server.py for this', 'info'); return; }}
+            const btn = getEventButton(event);
+            setBtnBusy(btn, true);
             fetch('/git-status?path=' + encodeURIComponent(path)).then(r => r.json()).then(git => {{
                 if (!git || git.status !== 'ok') {{
+                    setBtnBusy(btn, false);
                     showNotification((git && git.message) || 'Not a git repo', 'error');
                     return;
                 }}
                 const n = (git.default_files || []).length;
                 const msg = git.suggested_message || 'Update project';
                 const pushNote = git.has_remote ? ' and push' : ' (no remote — commit only)';
-                if (!confirm('Commit ' + n + ' file(s)' + pushNote + ' as “' + msg + '”?')) return;
+                if (!confirm('Commit ' + n + ' file(s)' + pushNote + ' as “' + msg + '”?')) {{
+                    setBtnBusy(btn, false);
+                    return;
+                }}
                 runCommitPush(path, {{
                     message: msg,
                     include_untracked: true,
                     push: !!git.has_remote,
-                }}, null);
-            }}).catch(() => showNotification('Error', 'error'));
+                }}, null).then(res => {{
+                    if (!res || res.status !== 'ok') setBtnBusy(btn, false);
+                }});
+            }}).catch(() => {{ setBtnBusy(btn, false); showNotification('Error', 'error'); }});
+        }}
+
+        /* ---- Early-press UX feedback for async action buttons ----
+           When a button's post-refresh effect is to become disabled/completed
+           (e.g. catalogue, screenshot, commit, publish, clone), simulate that
+           pressed/disabled state immediately upon completion so the user gets
+           clear, instant visual confirmation before any background rebuild. */
+        function getEventButton(event) {{
+            if (!event) return null;
+            if (event.currentTarget && event.currentTarget.tagName === 'BUTTON') return event.currentTarget;
+            return event.target && event.target.closest ? event.target.closest('button') : null;
+        }}
+        function setBtnBusy(btn, busy) {{
+            if (!btn) return;
+            btn.classList.toggle('is-busy', !!busy);
+            if (busy) {{
+                btn.setAttribute('aria-busy', 'true');
+            }} else {{
+                btn.removeAttribute('aria-busy');
+            }}
+        }}
+        function markBtnCompleted(btn, tip) {{
+            if (!btn) return;
+            btn.classList.remove('is-busy');
+            btn.removeAttribute('aria-busy');
+            btn.classList.add('is-disabled', 'just-done');
+            btn.disabled = true;
+            btn.setAttribute('aria-disabled', 'true');
+            if (tip) btn.title = tip;
+            btn.onclick = function(e) {{ if (e) e.stopPropagation(); }};
+        }}
+        function findProjectContainers(opts) {{
+            const matches = [];
+            const path = opts && opts.path;
+            const repoName = opts && opts.repoName;
+            document.querySelectorAll('.table-row, .project-card, .feed-card').forEach(el => {{
+                if (path && el.getAttribute('data-path') === path) matches.push(el);
+                else if (repoName && el.getAttribute('data-repo-name') === repoName) matches.push(el);
+            }});
+            return matches;
+        }}
+        function markProjectActionDone(opts) {{
+            if (!opts) return;
+            const acts = Array.isArray(opts.acts) ? opts.acts : [];
+            const containers = findProjectContainers(opts);
+            containers.forEach(el => {{
+                acts.forEach(act => {{
+                    el.querySelectorAll('button[data-act="' + act + '"]').forEach(btn => {{
+                        markBtnCompleted(btn, opts.tip);
+                    }});
+                }});
+                if (el.classList.contains('table-row')) {{
+                    if (opts.catDone) {{
+                        const td = el.querySelector('.col-cat');
+                        if (td) {{
+                            td.setAttribute('data-sort', '1');
+                            td.innerHTML = '<span class="has-yes" title="catalogue.json present">✓</span>';
+                        }}
+                    }}
+                    if (opts.shotDone) {{
+                        const td = el.querySelector('.col-shot');
+                        if (td) {{
+                            td.setAttribute('data-sort', '1');
+                            td.innerHTML = '<span class="has-yes" title="screenshot.png present">✓</span>';
+                        }}
+                    }}
+                    if (opts.commitDone) {{
+                        const dirtyTd = el.querySelector('.col-dirty');
+                        if (dirtyTd) {{
+                            dirtyTd.setAttribute('data-sort', '0');
+                            dirtyTd.textContent = '✓';
+                        }}
+                        if (opts.pushed) {{
+                            const syncTd = el.querySelector('.col-sync');
+                            if (syncTd) {{
+                                syncTd.setAttribute('data-sort', '0');
+                                syncTd.textContent = '✓';
+                            }}
+                        }}
+                    }}
+                    if (opts.publishDone && opts.visibility) {{
+                        const remTd = el.querySelector('.col-remote');
+                        if (remTd) {{
+                            const isPub = opts.visibility === 'public';
+                            remTd.setAttribute('data-sort', isPub ? '3' : '2');
+                            remTd.textContent = isPub ? '🌐 public' : '🔒 private';
+                        }}
+                    }}
+                }}
+            }});
         }}
         
         /* Cards are baked into dashboard.html at generation time, so a plain
@@ -4892,57 +5073,88 @@ def generate_html(projects: List[Dict]) -> str:
         function autogenCatalogue(path, event) {{
             if (event) {{ event.preventDefault(); event.stopPropagation(); }}
             if (!isLocalServer) {{ showNotification('Run server.py for this', 'info'); return; }}
+            const btn = getEventButton(event);
+            setBtnBusy(btn, true);
             fetch('/autogen-catalogue?path=' + encodeURIComponent(path)).then(r => r.json()).then(d => {{
                 if (d.status === 'ok') {{
+                    markBtnCompleted(btn, 'catalogue.json already present');
+                    markProjectActionDone({{ path: path, acts: ['catalogue'], tip: 'catalogue.json already present', catDone: true }});
                     showNotification('catalogue.json created for ' + path.split('/').pop(), 'success');
                     reloadWithFreshCards();
-                }} else showNotification(d.message || 'Failed', 'error');
-            }}).catch(() => showNotification('Error', 'error'));
+                }} else {{
+                    setBtnBusy(btn, false);
+                    showNotification(d.message || 'Failed', 'error');
+                }}
+            }}).catch(() => {{ setBtnBusy(btn, false); showNotification('Error', 'error'); }});
         }}
         
         function autogenScreenshot(path, event) {{
             if (event) {{ event.preventDefault(); event.stopPropagation(); }}
             if (!isLocalServer) {{ showNotification('Run server.py for this', 'info'); return; }}
+            const btn = getEventButton(event);
+            setBtnBusy(btn, true);
             showNotification('Capturing screenshot for ' + path.split('/').pop() + '…', 'info');
             fetch('/capture-screenshot?path=' + encodeURIComponent(path)).then(r => r.json()).then(d => {{
                 if (d.status === 'ok') {{
+                    markBtnCompleted(btn, 'screenshot.png already present');
+                    markProjectActionDone({{ path: path, acts: ['screenshot'], tip: 'screenshot.png already present', shotDone: true }});
                     showNotification('Screenshot saved', 'success');
                     reloadWithFreshCards();
-                }} else showNotification(d.message || 'Failed', 'error');
-            }}).catch(() => showNotification('Error', 'error'));
+                }} else {{
+                    setBtnBusy(btn, false);
+                    showNotification(d.message || 'Failed', 'error');
+                }}
+            }}).catch(() => {{ setBtnBusy(btn, false); showNotification('Error', 'error'); }});
         }}
 
         function promptImageGenerator(path, title, description, event) {{
             if (event) {{ event.preventDefault(); event.stopPropagation(); }}
+            if (!isLocalServer) {{ showNotification('Run server.py for this', 'info'); return; }}
+            const btn = getEventButton(event);
             const name = title || path.split('/').pop();
             const descPart = description ? ' — ' + description : '';
             const defaultPrompt =
                 'Clean, minimalist flat vector icon and preview graphic for the project "' +
                 name + '"' + descPart +
                 '. Modern geometric aesthetic, crisp edges, subtle gradient background, no text, suitable as a 16:9 screenshot.png thumbnail.';
-            const finalPrompt = window.prompt('Image generator prompt for ' + name + ':', defaultPrompt);
-            if (!finalPrompt) return;
-            if (navigator.clipboard && navigator.clipboard.writeText) {{
-                navigator.clipboard.writeText(finalPrompt).then(
-                    () => showNotification('Image prompt copied for ' + name, 'success'),
-                    () => showNotification('Prompt ready (copy manually)', 'info')
-                );
-            }} else {{
-                showNotification('Prompt ready (copy manually)', 'info');
-            }}
+            const finalPrompt = window.prompt('Describe the image to generate for ' + name + ':', defaultPrompt);
+            if (!finalPrompt || !finalPrompt.trim()) return;
+            setBtnBusy(btn, true);
+            showNotification('Generating screenshot.png for ' + name + '…', 'info');
+            fetch('/generate-image-screenshot', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{ path: path, prompt: finalPrompt.trim() }}),
+            }}).then(r => r.json()).then(d => {{
+                if (d.status === 'ok') {{
+                    markBtnCompleted(btn, 'screenshot.png already present');
+                    markProjectActionDone({{ path: path, acts: ['screenshot'], tip: 'screenshot.png already present', shotDone: true }});
+                    showNotification('Generated screenshot.png for ' + name, 'success');
+                    reloadWithFreshCards();
+                }} else {{
+                    setBtnBusy(btn, false);
+                    showNotification(d.message || 'Image generation failed', 'error');
+                }}
+            }}).catch(() => {{ setBtnBusy(btn, false); showNotification('Error generating image', 'error'); }});
         }}
         
         function autogenBoth(path, event) {{
             if (event) {{ event.preventDefault(); event.stopPropagation(); }}
             if (!isLocalServer) {{ showNotification('Run server.py for this', 'info'); return; }}
+            const btn = getEventButton(event);
+            setBtnBusy(btn, true);
             const name = path.split('/').pop();
             showNotification('Generating catalogue + screenshot for ' + name + '…', 'info');
             fetch('/autogen-catalogue?path=' + encodeURIComponent(path)).then(r => r.json())
                 .then(() => fetch('/capture-screenshot?path=' + encodeURIComponent(path)))
                 .then(r => r.json()).then(d => {{
+                    markBtnCompleted(btn, 'catalogue.json and screenshot.png present');
+                    markProjectActionDone({{ path: path, acts: ['both', 'catalogue', 'screenshot'], tip: 'Already generated', catDone: true, shotDone: true }});
                     showNotification('Generated catalogue + screenshot for ' + name, 'success');
                     reloadWithFreshCards();
                 }}).catch(() => {{
+                    markBtnCompleted(btn, 'catalogue.json created');
+                    markProjectActionDone({{ path: path, acts: ['both', 'catalogue'], tip: 'catalogue.json already present', catDone: true }});
                     showNotification('catalogue.json created (screenshot may have failed)', 'info');
                     reloadWithFreshCards();
                 }});
@@ -4957,23 +5169,39 @@ def generate_html(projects: List[Dict]) -> str:
         function cloneRepo(cloneUrl, name, event) {{
             if (event) {{ event.preventDefault(); event.stopPropagation(); }}
             if (!isLocalServer) {{ showNotification('Run server.py to clone', 'info'); return; }}
+            const btn = getEventButton(event);
+            setBtnBusy(btn, true);
             showNotification('Cloning ' + name + ' into ~/' + name + '…', 'info');
             fetch('/clone-repo?url=' + encodeURIComponent(cloneUrl) + '&name=' + encodeURIComponent(name) + '&editor=' + encodeURIComponent(activeEditor))
                 .then(r => r.json()).then(d => {{
+                    if (d.status === 'ok') {{
+                        markBtnCompleted(btn, 'Already cloned locally');
+                        markProjectActionDone({{ repoName: name, acts: ['clone', 'setup'], tip: 'Already cloned locally' }});
+                    }} else {{
+                        setBtnBusy(btn, false);
+                    }}
                     showNotification(d.status === 'ok' ? (d.message || 'Cloned') : (d.message || 'Clone failed'),
                                      d.status === 'ok' ? 'success' : 'error');
-                }}).catch(() => showNotification('Error', 'error'));
+                }}).catch(() => {{ setBtnBusy(btn, false); showNotification('Error', 'error'); }});
         }}
         
         function cloneRepoSetup(cloneUrl, name, event) {{
             if (event) {{ event.preventDefault(); event.stopPropagation(); }}
             if (!isLocalServer) {{ showNotification('Run server.py to clone', 'info'); return; }}
+            const btn = getEventButton(event);
+            setBtnBusy(btn, true);
             showNotification('Cloning ' + name + ' + generating catalogue/screenshot… (may take a moment)', 'info');
             fetch('/clone-repo?setup=1&url=' + encodeURIComponent(cloneUrl) + '&name=' + encodeURIComponent(name) + '&editor=' + encodeURIComponent(activeEditor))
                 .then(r => r.json()).then(d => {{
+                    if (d.status === 'ok') {{
+                        markBtnCompleted(btn, 'Already cloned locally');
+                        markProjectActionDone({{ repoName: name, acts: ['clone', 'setup'], tip: 'Already cloned locally' }});
+                    }} else {{
+                        setBtnBusy(btn, false);
+                    }}
                     showNotification(d.status === 'ok' ? (d.message || 'Cloned + set up') : (d.message || 'Failed'),
                                      d.status === 'ok' ? 'success' : 'error');
-                }}).catch(() => showNotification('Error', 'error'));
+                }}).catch(() => {{ setBtnBusy(btn, false); showNotification('Error', 'error'); }});
         }}
         
         /* ---- New project folder in ~ ---- */
@@ -5062,11 +5290,78 @@ def generate_html(projects: List[Dict]) -> str:
             applyTheme(themePref);
             applyTableCols();
             applyTableActs();
+
+            // Restore persisted filter chips (location, visibility, group),
+            // agent toggles, grid/table sort, action guide, and legend state.
+            try {{
+                const savedLoc = localStorage.getItem('dashboardLocFilter');
+                if (savedLoc) {{
+                    const chips = Array.from(document.querySelectorAll('.loc-chips .fchip:not(.stale-toggle)'));
+                    const match = chips.find(b => b.getAttribute('data-filter') === savedLoc);
+                    if (match) {{
+                        locFilter = savedLoc;
+                        chips.forEach(b => b.classList.toggle('active', b === match));
+                    }}
+                }}
+                const savedVis = localStorage.getItem('dashboardVisFilter');
+                if (savedVis) {{
+                    const chips = Array.from(document.querySelectorAll('.vis-chips .fchip'));
+                    const match = chips.find(b => b.getAttribute('data-vis') === savedVis);
+                    if (match) {{
+                        visFilter = savedVis;
+                        chips.forEach(b => b.classList.toggle('active', b === match));
+                    }}
+                }}
+                const savedGroup = localStorage.getItem('dashboardGroupFilter');
+                if (savedGroup) {{
+                    const chips = Array.from(document.querySelectorAll('.group-chips .fchip'));
+                    const match = chips.find(b => b.getAttribute('data-group') === savedGroup);
+                    if (match) {{
+                        groupFilter = savedGroup;
+                        chips.forEach(b => b.classList.toggle('active', b === match));
+                    }}
+                }}
+            }} catch (e) {{}}
+
             const agentsCb = document.getElementById('showAgents');
             if (agentsCb) agentsCb.checked = showAgents;
             const agentsLbl = document.querySelector('.agents-toggle');
             if (agentsLbl) agentsLbl.classList.toggle('active', showAgents);
+
+            const staleCb = document.getElementById('showStaleAgents');
+            if (staleCb) staleCb.checked = showStaleAgents;
+            const staleLbl = document.querySelector('.stale-toggle:not(.agents-toggle)');
+            if (staleLbl) staleLbl.classList.toggle('active', showStaleAgents);
+
             applyFilters();
+
+            try {{
+                const savedGridSort = localStorage.getItem('dashboardGridSort');
+                const sortSel = document.getElementById('sortSelect');
+                if (savedGridSort && sortSel && Array.from(sortSel.options).some(o => o.value === savedGridSort)) {{
+                    sortSel.value = savedGridSort;
+                    sortGrid(savedGridSort);
+                }}
+            }} catch (e) {{}}
+
+            try {{
+                const rawSort = localStorage.getItem(TABLE_SORT_STORAGE);
+                if (rawSort) {{
+                    const parsed = JSON.parse(rawSort);
+                    if (parsed && Number.isInteger(parsed.col) && (parsed.dir === 'asc' || parsed.dir === 'desc')) {{
+                        sortTable(parsed.col, parsed.type === 'num' ? 'num' : 'text', parsed.dir);
+                    }}
+                }}
+            }} catch (e) {{}}
+
+            try {{
+                if (localStorage.getItem('dashboardActGuideOpen') === 'true') {{
+                    toggleActGuide(true);
+                }}
+                if (localStorage.getItem('dashboardLegendOpen') === 'true') {{
+                    toggleLegend(true);
+                }}
+            }} catch (e) {{}}
         }})();
 
         (function initRowDrag() {{
@@ -5227,13 +5522,20 @@ def generate_html(projects: List[Dict]) -> str:
             event.preventDefault();
             event.stopPropagation();
             if (isLocalServer) {{
+                const btn = getEventButton(event);
+                setBtnBusy(btn, true);
                 fetch('/toggle-pin?path=' + encodeURIComponent(path))
                     .then(r => r.json())
                     .then(data => {{
+                        setBtnBusy(btn, false);
+                        if (btn) {{
+                            btn.classList.toggle('pinned', !!data.pinned);
+                            btn.title = (data.pinned ? 'Unpin' : 'Pin') + ' this project';
+                        }}
                         showNotification(data.pinned ? 'Pinned!' : 'Unpinned', 'success');
                         setTimeout(() => location.reload(), 400);
                     }})
-                    .catch(() => showNotification('Error', 'error'));
+                    .catch(() => {{ setBtnBusy(btn, false); showNotification('Error', 'error'); }});
             }} else {{
                 showNotification('Run server.py to pin projects', 'info');
             }}
@@ -5337,9 +5639,12 @@ def generate_html(projects: List[Dict]) -> str:
         setInterval(pollLiveServers, 5000);
 
         /* ---- Legend ---- */
-        function toggleLegend() {{
+        function toggleLegend(forceOpen) {{
             const p = document.getElementById('legendPanel');
-            p.style.display = p.style.display === 'none' ? '' : 'none';
+            if (!p) return;
+            const open = (typeof forceOpen === 'boolean') ? forceOpen : (p.style.display === 'none');
+            p.style.display = open ? '' : 'none';
+            try {{ localStorage.setItem('dashboardLegendOpen', open ? 'true' : 'false'); }} catch (e) {{}}
         }}
 
         /* ---- Shutdown dashboard server ---- */

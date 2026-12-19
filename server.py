@@ -4,12 +4,15 @@ Local server for Cursor Project Launcher.
 Serves the dashboard and handles opening projects in new Cursor windows.
 """
 
+import base64
 import http.server
 import shutil
 import socketserver
 import subprocess
 import threading
+import urllib.error
 import urllib.parse
+import urllib.request
 import os
 import sys
 import json
@@ -575,6 +578,73 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
             except Exception as e:
                 self.send_json_response(500, {"status": "error", "message": str(e)})
             return
+        if parsed.path == '/generate-image-screenshot':
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                body = self.rfile.read(length) if length else b'{}'
+                payload = json.loads(body.decode('utf-8'))
+            except Exception as e:
+                self.send_json_response(400, {"status": "error", "message": f"Bad JSON: {e}"})
+                return
+            path = payload.get('path', '')
+            prompt_text = (payload.get('prompt') or '').strip()
+            if not publish_repo.is_allowed_project_path(path):
+                self.send_json_response(400, {"status": "error", "message": "Invalid project path"})
+                return
+            if not prompt_text:
+                self.send_json_response(400, {"status": "error", "message": "Prompt is required"})
+                return
+            mflux_bin = (
+                shutil.which('mflux-generate-z-image-turbo')
+                or os.path.expanduser('~/.local/bin/mflux-generate-z-image-turbo')
+            )
+            if not mflux_bin or not os.path.exists(mflux_bin):
+                self.send_json_response(
+                    500,
+                    {"status": "error", "message": "mflux-generate-z-image-turbo not found. Install with: uv tool install mflux"},
+                )
+                return
+            out = os.path.join(path, 'screenshot.png')
+            tmp_out = os.path.join(path, '.screenshot_gen_tmp.png')
+            if os.path.exists(tmp_out):
+                try:
+                    os.remove(tmp_out)
+                except OSError:
+                    pass
+            cmd = [
+                mflux_bin,
+                '--prompt', prompt_text,
+                '--width', '1024',
+                '--height', '576',
+                '--steps', '9',
+                '--quantize', '8',
+                '--output', tmp_out,
+            ]
+            print(f"🎨 Generating local image (Z-Image-Turbo) for {path}...")
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=True, timeout=600)
+                if proc.returncode != 0 or not os.path.exists(tmp_out):
+                    err = (proc.stderr or proc.stdout or 'Generation failed').strip()[-300:]
+                    self.send_json_response(500, {"status": "error", "message": err})
+                    return
+                os.replace(tmp_out, out)
+                print(f"🎨 Saved local screenshot: {out}")
+                self.send_json_response(200, {"status": "ok", "file": out, "model": "z-image-turbo"})
+            except subprocess.TimeoutExpired:
+                if os.path.exists(tmp_out):
+                    try:
+                        os.remove(tmp_out)
+                    except OSError:
+                        pass
+                self.send_json_response(504, {"status": "error", "message": "Image generation timed out"})
+            except Exception as e:
+                if os.path.exists(tmp_out):
+                    try:
+                        os.remove(tmp_out)
+                    except OSError:
+                        pass
+                self.send_json_response(500, {"status": "error", "message": str(e)})
+            return
         if parsed.path == '/git-ignore-file':
             try:
                 length = int(self.headers.get('Content-Length', 0))
@@ -1089,7 +1159,7 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
                     '/screenshot-file', '/save-catalogue', '/save-repo-groups', '/shutdown',
                     '/autogen-catalogue', '/clone-repo', '/new-project',
                     '/publish-preview', '/publish-repo',
-                    '/git-status', '/git-commit-push', '/git-ignore-file',
+                    '/git-status', '/git-commit-push', '/git-ignore-file', '/generate-image-screenshot',
                     '/refresh-github', '/regenerate-dashboard')):
                 return  # Don't log API calls
             # Only log actual page requests
