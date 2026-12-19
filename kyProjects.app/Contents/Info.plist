@@ -4,15 +4,15 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>Cursor Launcher</string>
+	<string>kyProjects</string>
 	<key>CFBundleExecutable</key>
 	<string>launcher</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.kylemath.cursorlauncher</string>
+	<string>com.kylemath.kyprojects</string>
 	<key>CFBundleName</key>
-	<string>Cursor Launcher</string>
+	<string>kyProjects</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>

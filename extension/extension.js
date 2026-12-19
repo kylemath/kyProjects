@@ -3,7 +3,7 @@
 // Adds a status-bar "Run server" button (plus commands + hotkeys) that launches
 // the current project's dev server. How to start it comes from the optional
 // `server` block in the project's catalogue.json, or is auto-detected. This is
-// the in-editor companion to the cursor-launcher dashboard and uses the same
+// the in-editor companion to the kyProjects dashboard and uses the same
 // catalogue schema.
 
 const vscode = require('vscode');
@@ -251,16 +251,21 @@ function stopServer() {
 
 function findLauncherDir() {
   const candidates = [];
-  try {
-    const pointer = path.join(os.homedir(), '.cursor-launcher-dir');
-    if (fs.existsSync(pointer)) {
-      const p = fs.readFileSync(pointer, 'utf8').trim();
-      if (p) candidates.push(p);
+  for (const pointerName of ['.kyprojects-dir', '.cursor-launcher-dir']) {
+    try {
+      const pointer = path.join(os.homedir(), pointerName);
+      if (fs.existsSync(pointer)) {
+        const p = fs.readFileSync(pointer, 'utf8').trim();
+        if (p) candidates.push(p);
+      }
+    } catch (e) {
+      /* ignore */
     }
-  } catch (e) {
-    /* ignore */
   }
   candidates.push(
+    path.join(os.homedir(), 'kyProjects'),
+    path.join(os.homedir(), 'Coding', 'TOOLS', 'kyProjects'),
+    path.join(os.homedir(), 'Coding', 'kyProjects'),
     path.join(os.homedir(), 'cursor-launcher'),
     path.join(os.homedir(), 'Coding', 'TOOLS', 'cursor-launcher'),
     path.join(os.homedir(), 'Coding', 'cursor-launcher')
@@ -289,7 +294,7 @@ function openDashboard() {
     const dir = findLauncherDir();
     if (!dir) {
       vscode.window.showWarningMessage(
-        'Project Launcher: could not locate cursor-launcher (expected ~/cursor-launcher/server.py).'
+        'kyProjects: could not locate kyProjects (expected ~/kyProjects/server.py or ~/cursor-launcher/server.py).'
       );
       return;
     }

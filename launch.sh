@@ -1,5 +1,5 @@
 #!/bin/bash
-# Quick launcher script for Cursor Project Dashboard
+# Quick launcher script for kyProjects Dashboard
 
 cd "$(dirname "$0")"
 

@@ -19,7 +19,7 @@ class DashboardThemeTest(unittest.TestCase):
                 html_out = gd.generate_html([])
             self.assertIn('<meta name="color-scheme" content="light dark">', html_out)
             self.assertIn(':root[data-theme="light"]', html_out)
-            self.assertIn("--card-bg:#e1e5ee;", html_out)
+            self.assertIn("--card-bg:#f6f6f7;", html_out)
             self.assertIn("prefers-color-scheme: light", html_out)
             self.assertIn('id="themeSwitcher"', html_out)
             self.assertIn("setTheme('auto')", html_out)

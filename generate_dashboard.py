@@ -843,7 +843,7 @@ def get_remote_visibility(owner: str, repo: str) -> str:
     try:
         req = urllib.request.Request(f'https://api.github.com/repos/{owner}/{repo}')
         req.add_header('Accept', 'application/vnd.github+json')
-        req.add_header('User-Agent', 'cursor-launcher')
+        req.add_header('User-Agent', 'kyProjects')
         token = os.getenv('GITHUB_TOKEN')
         if token:
             req.add_header('Authorization', f'token {token}')
@@ -1140,6 +1140,19 @@ def project_demo_url(project: Dict) -> str:
         if parsed.netloc.lower() in ("github.com", "www.github.com"):
             continue
         return url
+    return ""
+
+
+def project_github_url(project: Dict) -> str:
+    """Return the repository's GitHub URL if known."""
+    url = (project.get("html_url") or "").strip()
+    if url.startswith(("http://", "https://")):
+        return url
+    git = project.get("git") or {}
+    owner = git.get("owner")
+    repo = git.get("repo_name") or project.get("id")
+    if owner and repo:
+        return f"https://github.com/{owner}/{repo}"
     return ""
 
 
@@ -1831,6 +1844,15 @@ def generate_feed_html(projects: List[Dict]) -> str:
     return f'<div class="feed-container">{cards}</div>'
 
 
+def _disabled_tbl_btn(cls: str, icon: str, tip: str, act: str = "") -> str:
+    act_attr = f' data-act="{act}"' if act else ''
+    return (
+        f'<button type="button" class="action-btn {cls} tbl-run is-disabled"{act_attr} disabled '
+        f'aria-disabled="true" onclick="event.stopPropagation()" '
+        f'title="{html.escape(tip, quote=True)}">{icon}</button>'
+    )
+
+
 def _github_table_row(p: Dict, columns: Optional[List[Dict]] = None) -> str:
     """A table row for a GitHub repo that isn't cloned locally."""
     title = html.escape(p['title'])
@@ -1844,24 +1866,54 @@ def _github_table_row(p: Dict, columns: Optional[List[Dict]] = None) -> str:
     has_shot = bool(p.get('screenshot_path') or p.get('screenshot_url') or p.get('has_catalogue'))
     cat_cell = '<span class="has-yes">✓</span>' if has_cat else '<span class="has-no">—</span>'
     shot_cell = '<span class="has-yes">✓</span>' if has_shot else '<span class="has-no">—</span>'
-    actions = github_card_open_actions(p)
+    if PUBLIC_MODE:
+        actions = github_card_open_actions(p)
+    else:
+        clone_url = _js_url(p.get("clone_url") or "")
+        name = (p.get("id") or "").replace("'", "\\'")
+        demo_url = project_demo_url(p)
+        if demo_url:
+            live_btn = (
+                f'<a class="action-btn live-btn tbl-run" data-act="live" href="{html.escape(demo_url, quote=True)}" '
+                f'target="_blank" rel="noopener" onclick="event.stopPropagation()" '
+                f'title="Open live site: {html.escape(demo_url, quote=True)}">🌐</a>'
+            )
+        else:
+            live_btn = _disabled_tbl_btn('live-btn', '🌐', 'No live demo URL configured', 'live')
+        actions = (
+            '<div class="tbl-acts">'
+            f'<button type="button" class="action-btn clone-btn tbl-run" data-act="clone" onclick="cloneRepo(\'{clone_url}\', \'{name}\', event)" '
+            f'title="Clone into ~/{name} and open in editor">⬇</button>'
+            f'<button type="button" class="action-btn gen-btn tbl-run" data-act="setup" onclick="cloneRepoSetup(\'{clone_url}\', \'{name}\', event)" '
+            f'title="Clone, then auto-generate catalogue.json + screenshot.png locally">✨</button>'
+            + _disabled_tbl_btn('run-btn', '▶', 'Clone repo first to run locally', 'run')
+            + live_btn
+            + f'<button type="button" class="action-btn both-btn tbl-run" data-act="github" onclick="openGithub(\'{html_url}\', event)" '
+            f'title="Open on GitHub">↗</button>'
+            + _disabled_tbl_btn('manage-inline', '⚙', 'Clone repo first to manage', 'manage')
+            + _disabled_tbl_btn('gen-btn', '📋', 'Clone repo first to create catalogue.json', 'catalogue')
+            + _disabled_tbl_btn('gen-btn', '📸', 'Clone repo first to capture screenshot.png', 'screenshot')
+            + _disabled_tbl_btn('sync-btn', '⬆', 'Clone repo first to commit', 'commit')
+            + _disabled_tbl_btn('pub-btn', '🐙', 'Already on GitHub', 'publish')
+            + '</div>'
+        )
     group = p.get("sorter_group") or ""
     search_str = html.escape(f"{p['title']} {p.get('rel_path','')} github {group}", quote=True)
     return f'''<tr class="table-row github-row searchable" {item_filter_attrs(p)} data-search="{search_str}" onclick="openGithub('{html_url}', event)">
-        <td class="td-title">{title} <span class="gh-tag">☁</span></td>
-        <td><span class="chip chip-github">GitHub</span></td>
-        <td data-sort="{html.escape(group.lower())}" onclick="event.stopPropagation()">{group_select_html(p, columns or [])}</td>
-        <td data-sort="">—</td>
-        <td data-sort="-1" class="td-mono">—</td>
-        <td data-sort="-1" class="td-mono">—</td>
-        <td data-sort="{remote_sort}">{remote}</td>
-        <td data-sort="{commit_ts}">{commit_rel}</td>
-        <td data-sort="{p.get('mtime', 0)}">{datetime.fromtimestamp(p['mtime']).strftime('%Y-%m-%d') if p.get('mtime') else ''}</td>
-        <td>{html.escape(p.get('status') or '')}</td>
-        <td data-sort="0" class="td-port">—</td>
-        <td data-sort="{1 if has_cat else 0}" class="td-has">{cat_cell}</td>
-        <td data-sort="{1 if has_shot else 0}" class="td-has">{shot_cell}</td>
-        <td class="td-run" data-sort="0">{actions}</td>
+        <td class="td-title col-project">{title} <span class="gh-tag">☁</span></td>
+        <td class="col-category"><span class="chip chip-github">GitHub</span></td>
+        <td class="col-group" data-sort="{html.escape(group.lower())}" onclick="event.stopPropagation()">{group_select_html(p, columns or [])}</td>
+        <td class="td-branch col-branch" data-sort="">—</td>
+        <td data-sort="-1" class="td-mono col-sync">—</td>
+        <td data-sort="-1" class="td-mono col-dirty">—</td>
+        <td class="col-remote" data-sort="{remote_sort}">{remote}</td>
+        <td class="col-commit" data-sort="{commit_ts}">{commit_rel}</td>
+        <td class="col-modified" data-sort="{p.get('mtime', 0)}">{datetime.fromtimestamp(p['mtime']).strftime('%Y-%m-%d') if p.get('mtime') else ''}</td>
+        <td class="col-status">{html.escape(p.get('status') or '')}</td>
+        <td data-sort="0" class="td-port col-port">—</td>
+        <td data-sort="{1 if has_cat else 0}" class="td-has col-cat">{cat_cell}</td>
+        <td data-sort="{1 if has_shot else 0}" class="td-has col-shot">{shot_cell}</td>
+        <td class="td-run col-actions" data-sort="0">{actions}</td>
     </tr>'''
 
 
@@ -1924,43 +1976,91 @@ def generate_table_html(projects: List[Dict], columns: Optional[List[Dict]] = No
         else:
             remote = 'remote'; remote_sort = 2
 
-        run_cell = ''
+        run_cell = (
+            '<div class="tbl-acts">'
+            + _disabled_tbl_btn('clone-btn', '⬇', 'Already cloned locally', 'clone')
+            + _disabled_tbl_btn('gen-btn', '✨', 'Already cloned locally', 'setup')
+        )
         if p.get('runnable'):
-            run_cell = (
-                f'<button class="action-btn run-btn tbl-run" onclick="launchApp(\'{escaped_path}\', event)" '
+            run_cell += (
+                f'<button type="button" class="action-btn run-btn tbl-run" data-act="run" onclick="launchApp(\'{escaped_path}\', event)" '
                 f'title="Run server">▶</button>'
             )
+        else:
+            run_cell += _disabled_tbl_btn('run-btn', '▶', 'No runnable dev server detected', 'run')
         demo_url = project_demo_url(p)
         if demo_url:
             run_cell += (
-                f'<a class="action-btn live-btn tbl-run" href="{html.escape(demo_url, quote=True)}" '
+                f'<a class="action-btn live-btn tbl-run" data-act="live" href="{html.escape(demo_url, quote=True)}" '
                 f'target="_blank" rel="noopener" onclick="event.stopPropagation()" '
                 f'title="Open live site: {html.escape(demo_url, quote=True)}">🌐</a>'
             )
+        else:
+            run_cell += _disabled_tbl_btn('live-btn', '🌐', 'No live demo URL configured', 'live')
+        gh_url = project_github_url(p)
+        if gh_url:
+            run_cell += (
+                f'<a class="action-btn both-btn tbl-run" data-act="github" href="{html.escape(gh_url, quote=True)}" '
+                f'target="_blank" rel="noopener" onclick="event.stopPropagation()" '
+                f'title="Open on GitHub: {html.escape(gh_url, quote=True)}">↗</a>'
+            )
+        else:
+            run_cell += _disabled_tbl_btn('both-btn', '↗', 'No GitHub remote configured', 'github')
+        has_cat = p.get('has_catalogue')
+        has_shot = bool(p.get('screenshot_path'))
         manage_cell = (
-            f'<button class="action-btn manage-inline tbl-run" onclick="openManage(\'{escaped_path}\', event)" '
+            f'<button type="button" class="action-btn manage-inline tbl-run" data-act="manage" onclick="openManage(\'{escaped_path}\', event)" '
             f'title="Manage">⚙</button>'
         )
+        if not has_cat:
+            manage_cell += (
+                f'<button type="button" class="action-btn gen-btn tbl-run" data-act="catalogue" onclick="autogenCatalogue(\'{escaped_path}\', event)" '
+                f'title="Create catalogue.json">📋</button>'
+            )
+        else:
+            manage_cell += _disabled_tbl_btn('gen-btn', '📋', 'catalogue.json already present', 'catalogue')
+        if has_shot:
+            manage_cell += _disabled_tbl_btn('gen-btn', '📸', 'screenshot.png already present', 'screenshot')
+        elif p.get('runnable'):
+            manage_cell += (
+                f'<button type="button" class="action-btn gen-btn tbl-run" data-act="screenshot" onclick="autogenScreenshot(\'{escaped_path}\', event)" '
+                f'title="Capture screenshot.png">📸</button>'
+            )
+        else:
+            escaped_title = html.escape(p.get('title') or '', quote=True).replace("'", "\\'")
+            escaped_desc = html.escape((p.get('description') or '').replace('\n', ' ').strip(), quote=True).replace("'", "\\'")
+            manage_cell += (
+                f'<button type="button" class="action-btn gen-btn tbl-run" data-act="screenshot" '
+                f'onclick="promptImageGenerator(\'{escaped_path}\', \'{escaped_title}\', \'{escaped_desc}\', event)" '
+                f'title="No dev server — generate image prompt">🎨</button>'
+            )
         git = p.get('git') or {}
         if git.get('is_repo') and git.get('uncommitted'):
             manage_cell += (
-                f'<button class="action-btn sync-btn tbl-run" onclick="commitNow(\'{escaped_path}\', event)" '
+                f'<button type="button" class="action-btn sync-btn tbl-run" data-act="commit" onclick="commitNow(\'{escaped_path}\', event)" '
                 f'title="Commit and push">⬆</button>'
             )
+        else:
+            commit_tip = "No uncommitted changes" if git.get('is_repo') else "Not a git repository"
+            manage_cell += _disabled_tbl_btn('sync-btn', '⬆', commit_tip, 'commit')
         if not git.get('has_remote'):
             manage_cell += (
-                f'<button class="action-btn pub-btn tbl-run" onclick="publishNow(\'{escaped_path}\', event)" '
+                f'<button type="button" class="action-btn pub-btn tbl-run" data-act="publish" onclick="publishNow(\'{escaped_path}\', event)" '
                 f'title="Publish to GitHub">🐙</button>'
             )
-        has_cat = p.get('has_catalogue')
-        has_shot = bool(p.get('screenshot_path'))
+        else:
+            manage_cell += _disabled_tbl_btn('pub-btn', '🐙', 'Already on GitHub', 'publish')
+        manage_cell += '</div>'
         cat_cell = ('<span class="has-yes" title="catalogue.json present">✓</span>'
                     if has_cat else
                     f'<button class="mini-gen" onclick="autogenCatalogue(\'{escaped_path}\', event)" title="Create catalogue.json">＋</button>')
+        escaped_title_shot = html.escape(p.get('title') or '', quote=True).replace("'", "\\'")
+        escaped_desc_shot = html.escape((p.get('description') or '').replace('\n', ' ').strip(), quote=True).replace("'", "\\'")
         shot_cell = ('<span class="has-yes" title="screenshot.png present">✓</span>'
                      if has_shot else
-                     (f'<button class="mini-gen" onclick="autogenScreenshot(\'{escaped_path}\', event)" title="Capture screenshot">📸</button>'
-                      if p.get('runnable') else '<span class="has-no">—</span>'))
+                     (f'<button class="mini-gen" onclick="autogenScreenshot(\'{escaped_path}\', event)" title="Capture screenshot.png">📸</button>'
+                      if p.get('runnable') else
+                      f'<button class="mini-gen" onclick="promptImageGenerator(\'{escaped_path}\', \'{escaped_title_shot}\', \'{escaped_desc_shot}\', event)" title="No dev server — generate image prompt">🎨</button>'))
         port = p.get('server_port')
         if port:
             pcls = 'port-pill ' + ('conflict' if p.get('port_conflict') else ('designated' if p.get('port_designated') else 'auto'))
@@ -1974,41 +2074,124 @@ def generate_table_html(projects: List[Dict], columns: Optional[List[Dict]] = No
         search_str = html.escape(
             f"{p['title']} {p.get('rel_path','')} {cat} {status} {branch} {group}", quote=True
         )
+        branch_title = (
+            f' title="{html.escape(g.get("current_branch") or "", quote=True)}"'
+            if is_repo and g.get('current_branch') else ''
+        )
         rows += f'''<tr class="table-row searchable" {item_filter_attrs(p)} data-search="{search_str}" data-port="{port or ''}" onclick="openProject('{escaped_path}', event)">
-            <td class="td-title">{title}</td>
-            <td><span class="chip chip-{cat.lower()}">{html.escape(cat)}</span></td>
-            <td data-sort="{html.escape(group.lower())}" onclick="event.stopPropagation()">{group_select_html(p, columns)}</td>
-            <td data-sort="{html.escape((g.get('current_branch') or '').lower())}">{branch}</td>
-            <td data-sort="{sync_sort}" class="td-mono">{sync}</td>
-            <td data-sort="{dirty_sort}" class="td-mono">{dirty_disp}</td>
-            <td data-sort="{remote_sort}">{remote}</td>
-            <td data-sort="{commit_ts}">{commit_rel}</td>
-            <td data-sort="{mtime}">{mod}</td>
-            <td>{status}</td>
-            <td data-sort="{port_sort}" class="td-port">{port_cell}</td>
-            <td data-sort="{1 if has_cat else 0}" class="td-has">{cat_cell}</td>
-            <td data-sort="{1 if has_shot else 0}" class="td-has">{shot_cell}</td>
-            <td class="td-run" data-sort="{1 if p.get('runnable') else 0}">{run_cell}{manage_cell}</td>
+            <td class="td-title col-project" title="{title}">{title}</td>
+            <td class="col-category"><span class="chip chip-{cat.lower()}">{html.escape(cat)}</span></td>
+            <td class="col-group" data-sort="{html.escape(group.lower())}" onclick="event.stopPropagation()">{group_select_html(p, columns)}</td>
+            <td class="td-branch col-branch" data-sort="{html.escape((g.get('current_branch') or '').lower())}"{branch_title}>{branch}</td>
+            <td data-sort="{sync_sort}" class="td-mono col-sync">{sync}</td>
+            <td data-sort="{dirty_sort}" class="td-mono col-dirty">{dirty_disp}</td>
+            <td class="col-remote" data-sort="{remote_sort}">{remote}</td>
+            <td class="col-commit" data-sort="{commit_ts}">{commit_rel}</td>
+            <td class="col-modified" data-sort="{mtime}">{mod}</td>
+            <td class="col-status">{status}</td>
+            <td data-sort="{port_sort}" class="td-port col-port">{port_cell}</td>
+            <td data-sort="{1 if has_cat else 0}" class="td-has col-cat">{cat_cell}</td>
+            <td data-sort="{1 if has_shot else 0}" class="td-has col-shot">{shot_cell}</td>
+            <td class="td-run col-actions" data-sort="{1 if p.get('runnable') else 0}">{run_cell}{manage_cell}</td>
         </tr>'''
 
+    col_toggles = [
+        ('category', 'Category'),
+        ('group', 'Group'),
+        ('branch', 'Branch'),
+        ('sync', 'Sync'),
+        ('dirty', 'Dirty'),
+        ('remote', 'Remote'),
+        ('commit', 'Last commit'),
+        ('modified', 'Modified'),
+        ('status', 'Status'),
+        ('port', 'Port'),
+        ('cat', 'Cat'),
+        ('shot', 'Shot'),
+    ]
+    col_chips = ''.join(
+        f'<button type="button" class="fchip col-chip" data-col="{key}" '
+        f'aria-pressed="true" onclick="toggleTableCol(\'{key}\')">{label}</button>'
+        for key, label in col_toggles
+    )
+
+    act_toggles = [
+        ('clone', '⬇', 'Clone', 'Clone an uncloned GitHub repo into ~/<name> and open it in your editor'),
+        ('setup', '✨', 'Setup', 'Clone repo, then auto-generate catalogue.json and screenshot.png locally'),
+        ('run', '▶', 'Run', 'Start the project dev server and open it in Chrome'),
+        ('live', '🌐', 'Live', 'Open the live demo or GitHub Pages site in a new tab'),
+        ('github', '↗', 'GitHub', 'Open the repository page on GitHub'),
+        ('manage', '⚙', 'Manage', 'Open Manage modal (catalogue, screenshot, publish, README)'),
+        ('catalogue', '📋', 'Catalogue', 'Auto-generate catalogue.json metadata file for this project'),
+        ('screenshot', '📸', 'Screenshot', 'Start the project server and capture screenshot.png'),
+        ('commit', '⬆', 'Commit', 'Stage, commit, and push uncommitted git changes'),
+        ('publish', '🐙', 'Publish', 'Create or update the GitHub repo (Pages optional)'),
+    ]
+    if PUBLIC_MODE:
+        act_bar_html = ''
+        act_guide_html = ''
+    else:
+        act_chips = ''.join(
+            f'<button type="button" class="fchip col-chip act-chip" data-act-toggle="{key}" '
+            f'aria-pressed="true" title="{html.escape(desc, quote=True)}" '
+            f'onclick="toggleTableAct(\'{key}\')">{icon} {label}</button>'
+            for key, icon, label, desc in act_toggles
+        )
+        act_guide_rows = ''.join(
+            f'<tr onclick="toggleTableAct(\'{key}\')">'
+            f'<td class="ag-icon">{icon}</td>'
+            f'<td class="ag-name">{label}</td>'
+            f'<td class="ag-desc">{html.escape(desc)}</td>'
+            f'<td class="ag-state"><input type="checkbox" data-act-cb="{key}" checked '
+            f'onclick="event.stopPropagation(); toggleTableAct(\'{key}\')" aria-label="Show {label} button"></td>'
+            f'</tr>'
+            for key, icon, label, desc in act_toggles
+        )
+        act_bar_html = f'''
+        <div class="table-bar-group table-act-group" id="tableActBar" role="group" aria-label="Toggle action buttons">
+            <span class="table-col-label">Buttons</span>
+            <div class="table-col-chips">{act_chips}</div>
+            <div class="table-col-presets">
+                <button type="button" class="fchip col-preset" onclick="setTableActPreset('all')" title="Show all 10 action buttons">All</button>
+                <button type="button" class="fchip col-preset" id="actGuideBtn" aria-expanded="false" onclick="toggleActGuide()" title="Show or hide icon guide explaining each button">? Key</button>
+            </div>
+        </div>'''
+        act_guide_html = f'''
+    <div class="act-guide" id="actGuide" style="display:none">
+        <table class="act-guide-table">
+            <thead><tr><th>Icon</th><th>Button</th><th>What it does</th><th>Show</th></tr></thead>
+            <tbody>{act_guide_rows}</tbody>
+        </table>
+    </div>'''
+
     return f'''
+    <div class="table-col-bar" id="tableColBar" role="group" aria-label="Toggle table columns and buttons">
+        <div class="table-bar-group">
+            <span class="table-col-label">Columns</span>
+            <div class="table-col-chips">{col_chips}</div>
+            <div class="table-col-presets">
+                <button type="button" class="fchip col-preset" onclick="setTableColPreset('compact')" title="Show only key columns (Project, Dirty, Remote, Port, Actions)">Compact</button>
+                <button type="button" class="fchip col-preset" onclick="setTableColPreset('all')" title="Show all columns">All</button>
+            </div>
+        </div>{act_bar_html}
+    </div>{act_guide_html}
     <div class="table-container">
         <table class="data-table" id="dataTable">
             <thead><tr>
-                <th class="sortable-th" onclick="sortTable(0,'text')">Project</th>
-                <th class="sortable-th" onclick="sortTable(1,'text')">Category</th>
-                <th class="sortable-th" onclick="sortTable(2,'text')">Group</th>
-                <th class="sortable-th" onclick="sortTable(3,'text')">Branch</th>
-                <th class="sortable-th" onclick="sortTable(4,'num')">Sync</th>
-                <th class="sortable-th" onclick="sortTable(5,'num')">Dirty</th>
-                <th class="sortable-th" onclick="sortTable(6,'num')">Remote</th>
-                <th class="sortable-th" onclick="sortTable(7,'num')">Last commit</th>
-                <th class="sortable-th" onclick="sortTable(8,'num')">Modified</th>
-                <th class="sortable-th" onclick="sortTable(9,'text')">Status</th>
-                <th class="sortable-th" onclick="sortTable(10,'num')">Port</th>
-                <th class="sortable-th" onclick="sortTable(11,'num')" title="catalogue.json present?">Cat</th>
-                <th class="sortable-th" onclick="sortTable(12,'num')" title="screenshot.png present?">Shot</th>
-                <th class="sortable-th" onclick="sortTable(13,'num')">Actions</th>
+                <th class="sortable-th col-project" onclick="sortTable(0,'text')">Project</th>
+                <th class="sortable-th col-category" onclick="sortTable(1,'text')">Category</th>
+                <th class="sortable-th col-group" onclick="sortTable(2,'text')">Group</th>
+                <th class="sortable-th col-branch" onclick="sortTable(3,'text')">Branch</th>
+                <th class="sortable-th col-sync" onclick="sortTable(4,'num')">Sync</th>
+                <th class="sortable-th col-dirty" onclick="sortTable(5,'num')">Dirty</th>
+                <th class="sortable-th col-remote" onclick="sortTable(6,'num')">Remote</th>
+                <th class="sortable-th col-commit" onclick="sortTable(7,'num')">Last commit</th>
+                <th class="sortable-th col-modified" onclick="sortTable(8,'num')">Modified</th>
+                <th class="sortable-th col-status" onclick="sortTable(9,'text')">Status</th>
+                <th class="sortable-th col-port" onclick="sortTable(10,'num')">Port</th>
+                <th class="sortable-th col-cat" onclick="sortTable(11,'num')" title="catalogue.json present?">Cat</th>
+                <th class="sortable-th col-shot" onclick="sortTable(12,'num')" title="screenshot.png present?">Shot</th>
+                <th class="sortable-th col-actions" onclick="sortTable(13,'num')">Actions</th>
             </tr></thead>
             <tbody>{rows}</tbody>
         </table>
@@ -2114,6 +2297,7 @@ def generate_html(projects: List[Dict]) -> str:
 
     n_local = sum(1 for p in display_projects if p.get('source') != 'github' and not p.get('is_stale'))
     n_github = sum(1 for p in display_projects if p.get('source') == 'github')
+    agent_count = sum(1 for p in display_projects if p['category'] == 'AGENTS' and not p.get('is_stale'))
     stale_agent_count = sum(1 for p in display_projects if p.get('is_stale'))
 
     filter_chips = ['<button class="fchip active" data-filter="all" onclick="setFilter(this,\'all\')">All</button>']
@@ -2136,6 +2320,12 @@ def generate_html(projects: List[Dict]) -> str:
             filter_chips.append(
                 f'<button class="fchip" data-filter="{cat}" onclick="setFilter(this,\'{cat}\')">'
                 f'{emoji} {label} <span class="fchip-count">{count_str}</span></button>'
+            )
+        if agent_count:
+            filter_chips.append(
+                f'<label class="fchip stale-toggle agents-toggle active" title="Show or hide agent worktree/scratch repos">'
+                f'<input type="checkbox" id="showAgents" checked onchange="toggleAgents(this.checked)">'
+                f' 🤖 Show agents <span class="fchip-count">{agent_count}</span></label>'
             )
         if stale_agent_count:
             filter_chips.append(
@@ -2218,12 +2408,12 @@ def generate_html(projects: List[Dict]) -> str:
     )
 
     if PUBLIC_MODE:
-        page_title = "Kyle Mathewson — Project library"
+        page_title = "kyProjects — Kyle Mathewson"
         page_description = (
-            '<meta name="description" content="Public GitHub projects — grid and feed.">\n'
-            '    <link rel="canonical" href="https://kylemath.github.io/cursor-launcher/">'
+            '<meta name="description" content="kyProjects — Public GitHub projects by Kyle Mathewson.">\n'
+            '    <link rel="canonical" href="https://kylemath.github.io/kyProjects/">'
         )
-        header_heading = "Project library"
+        header_heading = "kyProjects"
         header_right = f'''<div class="stats">
                             <div class="stat">{total} public repos</div>
                             <div class="stat">{with_catalogue} catalogued</div>
@@ -2233,16 +2423,16 @@ def generate_html(projects: List[Dict]) -> str:
                     <button class="legend-btn" onclick="toggleLegend()" title="Show key for icons and colors">? Legend</button>'''
         public_page_js = "true"
     else:
-        page_title = "Project Launcher"
+        page_title = "kyProjects"
         page_description = ""
-        header_heading = "Project Launcher"
+        header_heading = "kyProjects"
         header_right = f'''<div class="stats">
                             <div class="stat">{total} projects</div>
                             <div class="stat">{with_catalogue} catalogued</div>
                             <div class="stat">{len(pinned_projects)} pinned</div>
                             <div class="stat" id="serverStatus">⏳</div>
                         </div>
-                        <button class="shutdown-btn" onclick="shutdownDashboard()" title="Stop the Project Launcher server">⏹ Stop server</button>'''
+                        <button class="shutdown-btn" onclick="shutdownDashboard()" title="Stop the kyProjects server">⏹ Stop server</button>'''
         extra_controls = '''<div class="editor-switcher" id="editorSwitcher" title="Default IDE for project clicks">
                         <button class="editor-btn" data-editor="antigravity" onclick="setEditor('antigravity')">⚡ Antigravity</button>
                         <button class="editor-btn" data-editor="cursor" onclick="setEditor('cursor')">Cursor</button>
@@ -2269,7 +2459,7 @@ def generate_html(projects: List[Dict]) -> str:
     <meta name="color-scheme" content="light dark">
     <title>{page_title}</title>
     {page_description}
-    <meta name="theme-color" content="#1a1a2e">
+    <meta name="theme-color" content="#0a0a0b">
     <link rel="icon" type="image/png" sizes="32x32" href="favicon-32.png">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
     <link rel="manifest" href="manifest.webmanifest">
@@ -2285,17 +2475,17 @@ def generate_html(projects: List[Dict]) -> str:
             document.documentElement.setAttribute('data-theme', resolved);
             document.documentElement.setAttribute('data-theme-pref', pref);
             const meta = document.querySelector('meta[name="theme-color"]');
-            if (meta) meta.setAttribute('content', resolved === 'light' ? '#f4f5f8' : '#0a0a0b');
+            if (meta) meta.setAttribute('content', resolved === 'light' ? '#ffffff' : '#0a0a0b');
         }})();
     </script>
     <style>
         * {{ margin: 0; padding: 0; box-sizing: border-box; }}
         
         body {{
-            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-            background: linear-gradient(135deg, #1a1a2e 0%, #16213e 50%, #0f3460 100%);
+            font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', Roboto, sans-serif;
+            background: #0a0a0b;
             min-height: 100vh;
-            color: #fff;
+            color: #f5f5f6;
         }}
         
         .main-layout {{
@@ -2780,41 +2970,41 @@ def generate_html(projects: List[Dict]) -> str:
         }}
         :root[data-theme="light"] {{
             color-scheme: light;
-            --bg:#f5f6fa;
-            --bg-grad: radial-gradient(1100px 560px at 72% -12%, #ffffff 0%, #f1f3f8 62%);
-            --surface:#ffffff;
-            --surface-2:#f6f7fa;
-            --surface-3:#e9ecf3;
-            --card-bg:#e1e5ee;
-            --card-bg-hover:#d6dbe6;
-            --card-thumb-bg:#cdd3e0;
-            --git-pill-bg:#f4f6fa;
-            --border:#d5dbe6;
-            --border-strong:#bac2d2;
-            --text:#111318;
-            --text-dim:#444b59;
-            --text-faint:#687082;
-            --accent:#2563eb;
+            --bg:#ffffff;
+            --bg-grad:none;
+            --surface:#f6f6f7;
+            --surface-2:#ececef;
+            --surface-3:#e2e2e6;
+            --card-bg:#f6f6f7;
+            --card-bg-hover:#ececef;
+            --card-thumb-bg:#e2e2e6;
+            --git-pill-bg:#ececef;
+            --border:#d5d5db;
+            --border-strong:#b7b7c0;
+            --text:#000000;
+            --text-dim:#1c1c1f;
+            --text-faint:#3f3f46;
+            --accent:#1d4ed8;
             --accent-2:#6d28d9;
             --green:#16a34a;
             --green-strong:#15803d;
             --danger:#dc2626;
             --on-accent:#ffffff;
             --on-fchip:#ffffff;
-            --overlay-pill-bg:rgba(255,255,255,.9);
-            --chip-live-bg:rgba(255,255,255,.85);
-            --modal-backdrop:rgba(15,23,42,.38);
+            --overlay-pill-bg:rgba(255,255,255,.92);
+            --chip-live-bg:rgba(255,255,255,.88);
+            --modal-backdrop:rgba(0,0,0,.38);
             --git-ahead:#15803d;
             --git-behind:#b45309;
             --git-dirty:#c2410c;
             --git-pub:#15803d;
             --git-priv:#a16207;
-            --shadow:0 10px 28px rgba(15,23,42,.1);
-            --c-research:#4f46e5; --c-teaching:#16a34a; --c-tools:#d97706;
-            --c-puzzles:#7c3aed; --c-hardware:#dc2626; --c-other:#64748b;
+            --shadow:0 10px 28px rgba(0,0,0,.12);
+            --c-research:#1d4ed8; --c-teaching:#16a34a; --c-tools:#d97706;
+            --c-puzzles:#7c3aed; --c-hardware:#dc2626; --c-other:#52525b;
             --c-home:#0d9488; --c-pinned:#ca8a04; --c-recent:#0891b2;
             --c-agents:#9333ea;
-            --c-github:#64748b;
+            --c-github:#52525b;
         }}
 
         body {{
@@ -2830,7 +3020,7 @@ def generate_html(projects: List[Dict]) -> str:
         header {{ display:flex; flex-direction:column; gap:14px; margin-bottom:22px; text-align:left; }}
         .header-top {{ display:flex; align-items:flex-start; justify-content:space-between; gap:16px; flex-wrap:wrap; }}
         header h1 {{
-            font-size:22px; font-weight:700; letter-spacing:-.01em; margin:0 0 4px 0;
+            font-size:26px; font-weight:700; letter-spacing:-.02em; margin:0 0 4px 0;
             background:none; -webkit-text-fill-color:currentColor; color:var(--text);
             display:flex; align-items:center; gap:10px;
         }}
@@ -3016,12 +3206,102 @@ def generate_html(projects: List[Dict]) -> str:
         .data-table tbody tr:hover {{ background:var(--surface-2); }}
         .data-table tbody tr:last-child td {{ border-bottom:none; }}
         .td-title {{ color:var(--text); font-weight:600; white-space:nowrap;
-            max-width:clamp(180px,22vw,440px); overflow:hidden; text-overflow:ellipsis; }}
+            max-width:clamp(160px,22vw,380px); overflow:hidden; text-overflow:ellipsis; }}
+        .td-branch {{ max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+            font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }}
         .td-desc {{ color:var(--text-faint); max-width:340px; overflow:hidden;
             text-overflow:ellipsis; white-space:nowrap; }}
-        .td-run {{ text-align:right; white-space:nowrap; }}
-        .td-run .tbl-run {{ margin-left:3px; }}
-        .tbl-run {{ padding:4px 8px; font-size:12px; flex:0 0 auto; }}
+        .td-run {{ text-align:left; white-space:nowrap; }}
+        .tbl-acts {{ display:inline-flex; align-items:center; gap:3px; vertical-align:middle; }}
+        .td-run .action-btn, .tbl-run {{ display:inline-flex; vertical-align:middle; }}
+        .tbl-run {{ padding:0; min-width:26px; width:26px; height:26px; font-size:12px; flex:0 0 auto; }}
+        .td-run .action-btn.is-disabled,
+        .td-run .action-btn:disabled {{
+            background:var(--surface-2);
+            color:var(--text-faint);
+            border:1px solid var(--border);
+            opacity:.4;
+            cursor:not-allowed;
+            filter:grayscale(1);
+            transform:none;
+        }}
+        .td-run .action-btn.is-disabled:hover,
+        .td-run .action-btn:disabled:hover {{
+            background:var(--surface-2);
+            filter:grayscale(1);
+        }}
+
+        .table-col-bar {{ display:flex; align-items:center; gap:8px 14px; flex-wrap:wrap;
+            margin:0 0 10px; padding:8px 12px; background:var(--surface);
+            border:1px solid var(--border); border-radius:10px; }}
+        .table-bar-group {{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; flex:1 1 480px; min-width:0; }}
+        .table-act-group {{ padding-left:12px; border-left:1px solid var(--border); }}
+        @media (max-width: 1480px) {{
+            .table-act-group {{ padding-left:0; border-left:none; padding-top:6px; border-top:1px solid var(--border); flex-basis:100%; }}
+        }}
+        .table-col-label {{ font-size:11px; font-weight:700; letter-spacing:.05em;
+            text-transform:uppercase; color:var(--text-faint); white-space:nowrap; }}
+        .table-col-chips {{ display:flex; align-items:center; gap:6px; flex-wrap:wrap; flex:1; min-width:0; }}
+        .table-col-presets {{ display:flex; align-items:center; gap:6px; margin-left:auto; }}
+        .fchip.col-chip, .fchip.col-preset {{ padding:4px 9px; font-size:11.5px; font-weight:600; }}
+        .fchip.col-chip:not(.active) {{ opacity:.58; }}
+        .fchip.col-chip:not(.active):hover {{ opacity:1; }}
+        .fchip.col-preset {{ background:var(--surface-2); }}
+        .act-guide {{ margin:0 0 10px; background:var(--surface); border:1px solid var(--border);
+            border-radius:10px; overflow:hidden; }}
+        .act-guide-table {{ width:100%; border-collapse:collapse; font-size:12.5px; }}
+        .act-guide-table th {{ background:var(--surface-2); color:var(--text-faint); text-align:left;
+            font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:.04em;
+            padding:7px 12px; border-bottom:1px solid var(--border); }}
+        .act-guide-table td {{ padding:6px 12px; border-bottom:1px solid var(--border); color:var(--text-dim); }}
+        .act-guide-table tbody tr {{ cursor:pointer; }}
+        .act-guide-table tbody tr:hover {{ background:var(--surface-2); }}
+        .act-guide-table tbody tr:last-child td {{ border-bottom:none; }}
+        .act-guide-table .ag-icon {{ width:44px; text-align:center; font-size:14px; }}
+        .act-guide-table .ag-name {{ width:90px; font-weight:600; color:var(--text); white-space:nowrap; }}
+        .act-guide-table .ag-state {{ width:64px; text-align:center; }}
+        .act-guide-table .ag-state input {{ accent-color:var(--accent); cursor:pointer; }}
+        .data-table.hide-act-clone [data-act="clone"],
+        .data-table.hide-act-setup [data-act="setup"],
+        .data-table.hide-act-run [data-act="run"],
+        .data-table.hide-act-live [data-act="live"],
+        .data-table.hide-act-github [data-act="github"],
+        .data-table.hide-act-manage [data-act="manage"],
+        .data-table.hide-act-catalogue [data-act="catalogue"],
+        .data-table.hide-act-screenshot [data-act="screenshot"],
+        .data-table.hide-act-commit [data-act="commit"],
+        .data-table.hide-act-publish [data-act="publish"] {{ display:none !important; }}
+        .data-table thead th.col-actions {{ position:sticky; right:0; z-index:3;
+            background:var(--surface-2); border-left:1px solid var(--border);
+            box-shadow:-8px 0 12px -10px rgba(0,0,0,.22); }}
+        .data-table tbody td.col-actions {{ position:sticky; right:0; z-index:1;
+            background:var(--surface); border-left:1px solid var(--border);
+            box-shadow:-8px 0 12px -10px rgba(0,0,0,.22); }}
+        .data-table tbody tr:hover td.col-actions {{ background:var(--surface-2); }}
+        .data-table.hide-col-category .col-category,
+        .data-table.hide-col-group .col-group,
+        .data-table.hide-col-branch .col-branch,
+        .data-table.hide-col-sync .col-sync,
+        .data-table.hide-col-dirty .col-dirty,
+        .data-table.hide-col-remote .col-remote,
+        .data-table.hide-col-commit .col-commit,
+        .data-table.hide-col-modified .col-modified,
+        .data-table.hide-col-status .col-status,
+        .data-table.hide-col-port .col-port,
+        .data-table.hide-col-cat .col-cat,
+        .data-table.hide-col-shot .col-shot {{ display:none; }}
+
+        @media (max-width: 1240px) {{
+            .td-branch {{ max-width:150px; }}
+        }}
+        @media (max-width: 1040px) {{
+            .data-table thead th,
+            .data-table tbody td {{ padding:8px 8px; }}
+            .td-title {{ max-width:clamp(140px,28vw,300px); }}
+        }}
+        @media (max-width: 760px) {{
+            .td-title {{ max-width:210px; }}
+        }}
 
         footer {{ color:var(--text-faint); opacity:1; }}
 
@@ -3476,8 +3756,17 @@ def generate_html(projects: List[Dict]) -> str:
                     <h3>Screenshot</h3>
                     <div class="quick-actions">
                         <button class="qbtn accent" id="mgShotBtn" onclick="mgCapture()">📸 Capture small screenshot</button>
+                        <button class="qbtn gen" id="mgPromptBtn" type="button" onclick="mgBuildImagePrompt()">🎨 Image gen prompt</button>
                     </div>
-                    <div class="modal-hint">Starts the project's server (if any), captures the page, resizes it small, and saves <code>screenshot.png</code> in the project.</div>
+                    <div class="modal-hint">Starts the project's server (if any), captures the page, resizes it small, and saves <code>screenshot.png</code> in the project — or build a tailored prompt for a generated cover image.</div>
+                    <div id="mgPromptPanel" style="display:none; margin-top:6px;">
+                        <textarea id="mgImagePrompt" rows="5" placeholder="Click 'Image gen prompt' to draft a prompt from this project's metadata…" style="width:100%; background:var(--surface-2); border:1px solid var(--border); color:var(--text); border-radius:8px; padding:8px 10px; font-size:12.5px; line-height:1.45; font-family:inherit; resize:vertical;"></textarea>
+                        <div class="quick-actions" style="margin-top:6px;">
+                            <button class="qbtn primary" type="button" onclick="mgCopyImagePrompt()">📋 Copy prompt</button>
+                            <button class="qbtn" type="button" onclick="mgBuildImagePrompt(true)">↻ Refresh from fields</button>
+                        </div>
+                        <div class="modal-hint" style="margin-top:4px;">Paste into Gemini / Nano Banana / Antigravity / ChatGPT, then save the result as <code>screenshot.png</code> in the project folder.</div>
+                    </div>
                     <img id="mgShotPreview" class="screenshot-preview" style="display:none" alt="screenshot preview">
                 </div>
 
@@ -3609,6 +3898,118 @@ def generate_html(projects: List[Dict]) -> str:
             try {{ localStorage.setItem('dashboardView', name); }} catch (e) {{}}
         }}
         
+        const TABLE_COL_KEYS = ['category', 'group', 'branch', 'sync', 'dirty', 'remote', 'commit', 'modified', 'status', 'port', 'cat', 'shot'];
+        const TABLE_COL_STORAGE = 'dashboardTableCols';
+        function defaultVisibleTableCols() {{
+            const w = window.innerWidth || 1440;
+            if (w <= 760) return ['dirty', 'remote'];
+            if (w <= 1040) return ['category', 'dirty', 'remote', 'port'];
+            if (w <= 1240) return ['category', 'dirty', 'remote', 'commit', 'port'];
+            if (w <= 1440) return ['category', 'group', 'branch', 'sync', 'dirty', 'remote', 'commit', 'port', 'cat', 'shot'];
+            return TABLE_COL_KEYS.slice();
+        }}
+        let visibleTableCols = (function() {{
+            try {{
+                const raw = localStorage.getItem(TABLE_COL_STORAGE);
+                if (raw) {{
+                    const parsed = JSON.parse(raw);
+                    if (Array.isArray(parsed)) {{
+                        return new Set(parsed.filter(k => TABLE_COL_KEYS.includes(k)));
+                    }}
+                }}
+            }} catch (e) {{}}
+            return new Set(defaultVisibleTableCols());
+        }})();
+        function applyTableCols() {{
+            const table = document.getElementById('dataTable');
+            if (table) {{
+                TABLE_COL_KEYS.forEach(k => {{
+                    table.classList.toggle('hide-col-' + k, !visibleTableCols.has(k));
+                }});
+            }}
+            document.querySelectorAll('#tableColBar .col-chip').forEach(btn => {{
+                const k = btn.getAttribute('data-col');
+                const on = visibleTableCols.has(k);
+                btn.classList.toggle('active', on);
+                btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+            }});
+        }}
+        function saveTableCols() {{
+            try {{ localStorage.setItem(TABLE_COL_STORAGE, JSON.stringify(Array.from(visibleTableCols))); }} catch (e) {{}}
+        }}
+        function toggleTableCol(key) {{
+            if (!TABLE_COL_KEYS.includes(key)) return;
+            if (visibleTableCols.has(key)) visibleTableCols.delete(key);
+            else visibleTableCols.add(key);
+            saveTableCols();
+            applyTableCols();
+        }}
+        function setTableColPreset(preset) {{
+            if (preset === 'all') visibleTableCols = new Set(TABLE_COL_KEYS);
+            else visibleTableCols = new Set(['dirty', 'remote', 'port']);
+            saveTableCols();
+            applyTableCols();
+        }}
+
+        const TABLE_ACT_KEYS = ['clone', 'setup', 'run', 'live', 'github', 'manage', 'catalogue', 'screenshot', 'commit', 'publish'];
+        const TABLE_ACT_STORAGE = 'dashboardTableActsV2';
+        let visibleTableActs = (function() {{
+            try {{
+                const raw = localStorage.getItem(TABLE_ACT_STORAGE);
+                if (raw) {{
+                    const parsed = JSON.parse(raw);
+                    if (Array.isArray(parsed)) {{
+                        return new Set(parsed.filter(k => TABLE_ACT_KEYS.includes(k)));
+                    }}
+                }}
+            }} catch (e) {{}}
+            return new Set(TABLE_ACT_KEYS);
+        }})();
+        function applyTableActs() {{
+            const table = document.getElementById('dataTable');
+            if (table) {{
+                TABLE_ACT_KEYS.forEach(k => {{
+                    table.classList.toggle('hide-act-' + k, !visibleTableActs.has(k));
+                }});
+            }}
+            document.querySelectorAll('#tableActBar .act-chip').forEach(btn => {{
+                const k = btn.getAttribute('data-act-toggle');
+                const on = visibleTableActs.has(k);
+                btn.classList.toggle('active', on);
+                btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+            }});
+            document.querySelectorAll('#actGuide [data-act-cb]').forEach(cb => {{
+                const k = cb.getAttribute('data-act-cb');
+                cb.checked = visibleTableActs.has(k);
+            }});
+        }}
+        function saveTableActs() {{
+            try {{ localStorage.setItem(TABLE_ACT_STORAGE, JSON.stringify(Array.from(visibleTableActs))); }} catch (e) {{}}
+        }}
+        function toggleTableAct(key) {{
+            if (!TABLE_ACT_KEYS.includes(key)) return;
+            if (visibleTableActs.has(key)) visibleTableActs.delete(key);
+            else visibleTableActs.add(key);
+            saveTableActs();
+            applyTableActs();
+        }}
+        function setTableActPreset(preset) {{
+            if (preset === 'all') visibleTableActs = new Set(TABLE_ACT_KEYS);
+            saveTableActs();
+            applyTableActs();
+        }}
+        function toggleActGuide() {{
+            const el = document.getElementById('actGuide');
+            const btn = document.getElementById('actGuideBtn');
+            if (!el) return;
+            const open = el.style.display === 'none';
+            el.style.display = open ? '' : 'none';
+            if (btn) {{
+                btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+                btn.classList.toggle('active', open);
+            }}
+        }}
+
         let sortState = {{ col: null, dir: 'asc' }};
         function sortTable(col, type) {{
             const table = document.getElementById('dataTable');
@@ -3648,6 +4049,14 @@ def generate_html(projects: List[Dict]) -> str:
         let locFilter = 'all';
         let visFilter = 'all';
         let groupFilter = 'all';
+        let showAgents = (function() {{
+            try {{
+                const saved = localStorage.getItem('dashboardShowAgents');
+                if (saved === 'false') return false;
+                if (saved === 'true') return true;
+            }} catch (e) {{}}
+            return true;
+        }})();
         let showStaleAgents = false;
         function setFilter(btn, filter) {{
             locFilter = filter;
@@ -3659,9 +4068,18 @@ def generate_html(projects: List[Dict]) -> str:
             document.querySelectorAll('.vis-chips .fchip').forEach(b => b.classList.toggle('active', b === btn));
             applyFilters();
         }}
+        function toggleAgents(show) {{
+            showAgents = !!show;
+            try {{ localStorage.setItem('dashboardShowAgents', showAgents ? 'true' : 'false'); }} catch (e) {{}}
+            const lbl = document.querySelector('.agents-toggle');
+            if (lbl) lbl.classList.toggle('active', showAgents);
+            const cb = document.getElementById('showAgents');
+            if (cb) cb.checked = showAgents;
+            applyFilters();
+        }}
         function toggleStaleAgents(show) {{
             showStaleAgents = !!show;
-            const lbl = document.querySelector('.stale-toggle');
+            const lbl = document.querySelector('.stale-toggle:not(.agents-toggle)');
             if (lbl) lbl.classList.toggle('active', showStaleAgents);
             applyFilters();
         }}
@@ -3683,8 +4101,9 @@ def generate_html(projects: List[Dict]) -> str:
                 else if (visFilter === 'public') visOk = vis === 'public';
                 else visOk = vis !== 'public';
                 const groupOk = groupFilter === 'all' || el.getAttribute('data-group') === groupFilter;
+                const agentOk = showAgents || locFilter === 'AGENTS' || el.getAttribute('data-category') !== 'AGENTS';
                 const staleOk = showStaleAgents || el.getAttribute('data-stale') !== 'true';
-                el.classList.toggle('filter-hidden', !(locOk && visOk && groupOk && staleOk));
+                el.classList.toggle('filter-hidden', !(locOk && visOk && groupOk && agentOk && staleOk));
             }});
             applyRowVisibility();
         }}
@@ -3727,6 +4146,10 @@ def generate_html(projects: List[Dict]) -> str:
             document.getElementById('mgPath').textContent = path;
             document.getElementById('mgTitle').textContent = 'Manage · ' + path.split('/').pop();
             document.getElementById('mgShotPreview').style.display = 'none';
+            const pp = document.getElementById('mgPromptPanel');
+            const pb = document.getElementById('mgImagePrompt');
+            if (pp) pp.style.display = 'none';
+            if (pb) pb.value = '';
             document.getElementById('mgSaveHint').textContent = '';
             document.getElementById('mgMdList').innerHTML = '';
             document.getElementById('mgRunBtn').style.display = 'none';
@@ -3831,6 +4254,55 @@ def generate_html(projects: List[Dict]) -> str:
                 .catch(() => showNotification('Error', 'error'));
         }}
         function mgRun() {{ if (mgPath) launchApp(mgPath, new Event('x')); }}
+        function mgBuildImagePrompt(forceRefresh) {{
+            const panel = document.getElementById('mgPromptPanel');
+            const box = document.getElementById('mgImagePrompt');
+            if (!panel || !box) return;
+            const title = (document.getElementById('mgF_title')?.value || (mgPath ? mgPath.split('/').pop() : 'Project')).trim();
+            const oneLiner = (document.getElementById('mgF_oneLiner')?.value || '').trim();
+            const desc = (document.getElementById('mgF_description')?.value || '').trim();
+            const cats = (document.getElementById('mgF_categories')?.value || '').trim();
+            const tags = (document.getElementById('mgF_tags')?.value || '').trim();
+            const topics = [cats, tags].filter(Boolean).join(', ');
+            const summary = oneLiner || desc || 'a modern developer/research tool';
+            if (forceRefresh || !box.value.trim()) {{
+                const lines = [
+                    'Create a clean, minimal 16:10 hero cover illustration for a software/research project card named "' + title + '".',
+                    'Concept: ' + summary + '.',
+                ];
+                if (desc && desc !== oneLiner) {{
+                    lines.push('Context: ' + desc.slice(0, 260) + (desc.length > 260 ? '…' : ''));
+                }}
+                if (topics) {{
+                    lines.push('Themes/keywords: ' + topics + '.');
+                }}
+                lines.push(
+                    'Style: sleek dark charcoal background (#0a0a0b to #151518), subtle cool blue accent (#6ea8fe), crisp geometric/editorial visual metaphor, high contrast, generous negative space, suitable as a small thumbnail card. No tiny text, no watermarks, no UI clutter.'
+                );
+                box.value = lines.join('\\n');
+            }}
+            panel.style.display = '';
+        }}
+        function mgCopyImagePrompt() {{
+            const box = document.getElementById('mgImagePrompt');
+            if (!box || !box.value.trim()) {{
+                mgBuildImagePrompt(true);
+            }}
+            const text = box ? box.value : '';
+            if (navigator.clipboard && navigator.clipboard.writeText) {{
+                navigator.clipboard.writeText(text)
+                    .then(() => showNotification('Image generation prompt copied', 'success'))
+                    .catch(() => {{
+                        box.select();
+                        document.execCommand('copy');
+                        showNotification('Image generation prompt copied', 'success');
+                    }});
+            }} else if (box) {{
+                box.select();
+                document.execCommand('copy');
+                showNotification('Image generation prompt copied', 'success');
+            }}
+        }}
         function mgCapture() {{
             if (!isLocalServer) {{ showNotification('Run server.py for this', 'info'); return; }}
             const btn = document.getElementById('mgShotBtn');
@@ -4269,6 +4741,13 @@ def generate_html(projects: List[Dict]) -> str:
                 cb.checked = f.kind !== 'unmerged';
                 cb.dataset.path = f.path;
                 cb.dataset.kind = f.kind;
+                cb.addEventListener('change', () => {{
+                    if (!cb.checked && isLocalServer && mgPath) {{
+                        if (confirm('Add “' + f.path + '” to .gitignore?')) {{
+                            addToGitignore(mgPath, f.path);
+                        }}
+                    }}
+                }});
                 const xy = document.createElement('span');
                 xy.className = 'commit-xy' + (f.kind === 'untracked' ? ' untracked' : '');
                 xy.textContent = f.xy || (f.kind === 'untracked' ? '??' : 'M');
@@ -4291,6 +4770,22 @@ def generate_html(projects: List[Dict]) -> str:
 
         function mgCommitSelect(on) {{
             document.querySelectorAll('#mgCommitFiles input[type=checkbox]').forEach(cb => {{ cb.checked = !!on; }});
+        }}
+
+        function addToGitignore(path, relFile) {{
+            if (!isLocalServer || !path || !relFile) return;
+            fetch('/git-ignore-file', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{ path: path, file: relFile }}),
+            }}).then(r => r.json()).then(d => {{
+                if (d.status === 'ok') {{
+                    showNotification((d.added ? 'Added to .gitignore: ' : 'Already in .gitignore: ') + relFile, 'success');
+                    fetch('/git-status?path=' + encodeURIComponent(path)).then(r => r.json()).then(git => {{
+                        if (git && git.status === 'ok') fillCommitFromGit(git);
+                    }}).catch(() => {{}});
+                }} else showNotification(d.message || 'Failed to update .gitignore', 'error');
+            }}).catch(() => showNotification('Error updating .gitignore', 'error'));
         }}
 
         function selectedCommitFiles() {{
@@ -4416,6 +4911,26 @@ def generate_html(projects: List[Dict]) -> str:
                 }} else showNotification(d.message || 'Failed', 'error');
             }}).catch(() => showNotification('Error', 'error'));
         }}
+
+        function promptImageGenerator(path, title, description, event) {{
+            if (event) {{ event.preventDefault(); event.stopPropagation(); }}
+            const name = title || path.split('/').pop();
+            const descPart = description ? ' — ' + description : '';
+            const defaultPrompt =
+                'Clean, minimalist flat vector icon and preview graphic for the project "' +
+                name + '"' + descPart +
+                '. Modern geometric aesthetic, crisp edges, subtle gradient background, no text, suitable as a 16:9 screenshot.png thumbnail.';
+            const finalPrompt = window.prompt('Image generator prompt for ' + name + ':', defaultPrompt);
+            if (!finalPrompt) return;
+            if (navigator.clipboard && navigator.clipboard.writeText) {{
+                navigator.clipboard.writeText(finalPrompt).then(
+                    () => showNotification('Image prompt copied for ' + name, 'success'),
+                    () => showNotification('Prompt ready (copy manually)', 'info')
+                );
+            }} else {{
+                showNotification('Prompt ready (copy manually)', 'info');
+            }}
+        }}
         
         function autogenBoth(path, event) {{
             if (event) {{ event.preventDefault(); event.stopPropagation(); }}
@@ -4509,7 +5024,7 @@ def generate_html(projects: List[Dict]) -> str:
             document.documentElement.setAttribute('data-theme', resolved);
             document.documentElement.setAttribute('data-theme-pref', themePref);
             const meta = document.querySelector('meta[name="theme-color"]');
-            if (meta) meta.setAttribute('content', resolved === 'light' ? '#f4f5f8' : '#0a0a0b');
+            if (meta) meta.setAttribute('content', resolved === 'light' ? '#ffffff' : '#0a0a0b');
             document.querySelectorAll('.theme-btn').forEach(b =>
                 b.classList.toggle('active', b.getAttribute('data-theme-pref') === themePref));
             return resolved;
@@ -4545,6 +5060,12 @@ def generate_html(projects: List[Dict]) -> str:
             switchView(v);
             setEditor(activeEditor, {{ silent: true }});
             applyTheme(themePref);
+            applyTableCols();
+            applyTableActs();
+            const agentsCb = document.getElementById('showAgents');
+            if (agentsCb) agentsCb.checked = showAgents;
+            const agentsLbl = document.querySelector('.agents-toggle');
+            if (agentsLbl) agentsLbl.classList.toggle('active', showAgents);
             applyFilters();
         }})();
 
@@ -4826,7 +5347,7 @@ def generate_html(projects: List[Dict]) -> str:
             if (!isLocalServer) {{ showNotification('Not running as a server', 'info'); return; }}
             if (!confirm('Stop the Project Launcher server?')) return;
             fetch('/shutdown').then(() => {{
-                document.body.innerHTML = '<div style="font-family:-apple-system,sans-serif;background:var(--bg);color:var(--text);height:100vh;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:16px"><h2>Server stopped</h2><p style="color:var(--text-faint)">Run <code>python3 server.py</code> in the cursor-launcher folder to restart.</p></div>';
+                document.body.innerHTML = '<div style="font-family:-apple-system,sans-serif;background:var(--bg);color:var(--text);height:100vh;display:flex;align-items:center;justify-content:center;flex-direction:column;gap:16px"><h2>Server stopped</h2><p style="color:var(--text-faint)">Run <code>python3 server.py</code> in the kyProjects folder to restart.</p></div>';
             }}).catch(() => {{}});
         }}
 

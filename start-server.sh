@@ -1,5 +1,5 @@
 #!/bin/bash
-# Start the Cursor Project Launcher server
+# Start the kyProjects server
 
 cd "$(dirname "$0")"
 

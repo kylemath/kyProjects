@@ -1,11 +1,11 @@
 {
-  "id": "cursor-launcher",
-  "title": "Cursor Launcher",
-  "oneLiner": "An easy to launch web interface to open cursor workspaces with cards",
-  "demoUrl": "https://github.com/kylemath/cursor-launcher",
-  "screenshot": "https://raw.githubusercontent.com/kylemath/cursor-launcher/main/screenshot.png",
+  "id": "kyProjects",
+  "title": "kyProjects",
+  "oneLiner": "Local project launcher and public GitHub showcase with offline, private repo, IDE, and dev-server workflows",
+  "demoUrl": "https://kylemath.github.io/kyProjects/",
+  "screenshot": "https://raw.githubusercontent.com/kylemath/kyProjects/main/screenshot.png",
   "kind": "project",
-  "categories": ["coding", "workflow", "cursor"],
-  "tags": ["coding", "workflow", "cursor"],
+  "categories": ["coding", "workflow", "launcher"],
+  "tags": ["coding", "workflow", "launcher"],
   "status": "published"
 }

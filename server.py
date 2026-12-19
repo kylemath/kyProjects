@@ -575,6 +575,39 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
             except Exception as e:
                 self.send_json_response(500, {"status": "error", "message": str(e)})
             return
+        if parsed.path == '/git-ignore-file':
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                body = self.rfile.read(length) if length else b'{}'
+                payload = json.loads(body.decode('utf-8'))
+            except Exception as e:
+                self.send_json_response(400, {"status": "error", "message": f"Bad JSON: {e}"})
+                return
+            path = payload.get('path', '')
+            rel_file = (payload.get('file') or '').strip()
+            if not publish_repo.is_allowed_project_path(path):
+                self.send_json_response(400, {"status": "error", "message": "Invalid project path"})
+                return
+            if not rel_file or rel_file.startswith('/') or '..' in rel_file.split('/'):
+                self.send_json_response(400, {"status": "error", "message": "Invalid file path"})
+                return
+            try:
+                gitignore_path = os.path.join(path, '.gitignore')
+                existing = ''
+                if os.path.exists(gitignore_path):
+                    with open(gitignore_path, 'r', encoding='utf-8') as f:
+                        existing = f.read()
+                lines = [ln.strip() for ln in existing.splitlines()]
+                added = False
+                if rel_file not in lines:
+                    prefix = '' if (not existing or existing.endswith('\n')) else '\n'
+                    with open(gitignore_path, 'a', encoding='utf-8') as f:
+                        f.write(prefix + rel_file + '\n')
+                    added = True
+                self.send_json_response(200, {"status": "ok", "file": rel_file, "added": added})
+            except Exception as e:
+                self.send_json_response(500, {"status": "error", "message": str(e)})
+            return
         if parsed.path == '/git-commit-push':
             try:
                 length = int(self.headers.get('Content-Length', 0))
@@ -1056,7 +1089,7 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
                     '/screenshot-file', '/save-catalogue', '/save-repo-groups', '/shutdown',
                     '/autogen-catalogue', '/clone-repo', '/new-project',
                     '/publish-preview', '/publish-repo',
-                    '/git-status', '/git-commit-push',
+                    '/git-status', '/git-commit-push', '/git-ignore-file',
                     '/refresh-github', '/regenerate-dashboard')):
                 return  # Don't log API calls
             # Only log actual page requests

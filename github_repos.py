@@ -202,7 +202,7 @@ def _github_token() -> str:
 def _http_get(url: str, timeout: int = 20) -> Optional[bytes]:
     req = urllib.request.Request(url, headers={
         "Accept": "application/vnd.github+json",
-        "User-Agent": "cursor-launcher",
+        "User-Agent": "kyProjects",
     })
     token = _github_token()
     if token:

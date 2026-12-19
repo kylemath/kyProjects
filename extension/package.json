@@ -1,6 +1,6 @@
 {
-  "name": "cursor-server-launcher",
-  "displayName": "Project Server Launcher",
+  "name": "kyprojects-server-launcher",
+  "displayName": "kyProjects Server Launcher",
   "description": "One-click status-bar button to launch the current project's dev server (HTML / Python / Node), driven by catalogue.json or auto-detection.",
   "version": "0.3.0",
   "publisher": "kylemath",
@@ -13,7 +13,7 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "https://github.com/kylemath/cursor-launcher",
+    "url": "https://github.com/kylemath/kyProjects",
     "directory": "extension"
   },
   "main": "./extension.js",

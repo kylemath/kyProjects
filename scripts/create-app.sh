@@ -2,7 +2,7 @@
 set -e
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PROJECT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-APP_NAME="CursorLauncher"
+APP_NAME="kyProjects"
 APP_DIR="$PROJECT_DIR/$APP_NAME.app"
 BUILD_COPY="$PROJECT_DIR/build/$APP_NAME.app"
 
@@ -16,15 +16,15 @@ cat > "$APP_DIR/Contents/Info.plist" << 'PLIST'
 <plist version="1.0">
 <dict>
 	<key>CFBundleDisplayName</key>
-	<string>Cursor Launcher</string>
+	<string>kyProjects</string>
 	<key>CFBundleExecutable</key>
 	<string>launcher</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>com.kylemath.cursorlauncher</string>
+	<string>com.kylemath.kyprojects</string>
 	<key>CFBundleName</key>
-	<string>Cursor Launcher</string>
+	<string>kyProjects</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
@@ -46,7 +46,8 @@ cat > "$APP_DIR/Contents/MacOS/launcher" << 'LAUNCHER'
 # Thin wrapper: find the project, then run scripts/launch.sh
 
 BUNDLE_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-POINTER="$HOME/.cursor-launcher-dir"
+POINTER="$HOME/.kyprojects-dir"
+LEGACY_POINTER="$HOME/.cursor-launcher-dir"
 
 find_project() {
   local sibling
@@ -65,8 +66,20 @@ find_project() {
     fi
   fi
 
+  if [ -f "$LEGACY_POINTER" ]; then
+    local stored
+    stored=$(cat "$LEGACY_POINTER" 2>/dev/null)
+    if [ -n "$stored" ] && [ -f "$stored/scripts/launch.sh" ]; then
+      echo "$stored"
+      return 0
+    fi
+  fi
+
   local candidate
   for candidate in \
+    "$HOME/kyProjects" \
+    "$HOME/Coding/TOOLS/kyProjects" \
+    "$HOME/Coding/kyProjects" \
     "$HOME/cursor-launcher" \
     "$HOME/Coding/TOOLS/cursor-launcher" \
     "$HOME/Coding/cursor-launcher"; do
@@ -82,9 +95,9 @@ find_project() {
 PROJECT_DIR="$(find_project)" || true
 
 if [ -z "$PROJECT_DIR" ] || [ ! -f "$PROJECT_DIR/scripts/launch.sh" ]; then
-  osascript -e 'display dialog "Could not find the cursor-launcher project.
+  osascript -e 'display dialog "Could not find the kyProjects project.
 
-Put the repo at ~/cursor-launcher, or keep CursorLauncher.app inside the project folder and launch it once from there." with title "Cursor Launcher" buttons {"OK"} default button "OK" with icon stop'
+Put the repo at ~/kyProjects (or ~/cursor-launcher), or keep kyProjects.app inside the project folder and launch it once from there." with title "kyProjects" buttons {"OK"} default button "OK" with icon stop'
   exit 1
 fi
 
@@ -95,7 +108,7 @@ chmod +x "$APP_DIR/Contents/MacOS/launcher"
 
 if [ -f "$PROJECT_DIR/build/AppIcon.icns" ]; then
   cp "$PROJECT_DIR/build/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
-elif [ -f "$PROJECT_DIR/CursorLauncher.app/Contents/Resources/AppIcon.icns" ]; then
+elif [ -f "$PROJECT_DIR/kyProjects.app/Contents/Resources/AppIcon.icns" ]; then
   true
 fi
 

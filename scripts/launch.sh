@@ -1,12 +1,12 @@
 #!/bin/bash
-# Cursor Project Launcher — start the local server, then open a regular Chrome window.
+# kyProjects — start the local server, then open a regular Chrome window.
 
 PROJECT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PORT=8847
 URL="http://localhost:$PORT/"
 LOG_FILE="$PROJECT_DIR/.app-launcher.log"
-APP_NAME="Cursor Launcher"
-POINTER="$HOME/.cursor-launcher-dir"
+APP_NAME="kyProjects"
+POINTER="$HOME/.kyprojects-dir"
 
 exec > "$LOG_FILE" 2>&1
 
@@ -14,9 +14,9 @@ echo "=== $APP_NAME launch at $(date) ==="
 echo "PROJECT_DIR: $PROJECT_DIR"
 
 if [ ! -f "$PROJECT_DIR/server.py" ]; then
-  osascript -e "display dialog \"Could not find the cursor-launcher project.
+  osascript -e "display dialog \"Could not find the kyProjects project.
 
-Put the repo at ~/cursor-launcher, or keep CursorLauncher.app inside the project folder and launch it once from there.\" with title \"$APP_NAME\" buttons {\"OK\"} default button \"OK\" with icon stop"
+Put the repo at ~/kyProjects (or ~/cursor-launcher), or keep kyProjects.app inside the project folder and launch it once from there.\" with title \"$APP_NAME\" buttons {\"OK\"} default button \"OK\" with icon stop"
   exit 1
 fi
 

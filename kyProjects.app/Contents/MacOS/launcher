@@ -2,7 +2,8 @@
 # Thin wrapper: find the project, then run scripts/launch.sh
 
 BUNDLE_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
-POINTER="$HOME/.cursor-launcher-dir"
+POINTER="$HOME/.kyprojects-dir"
+LEGACY_POINTER="$HOME/.cursor-launcher-dir"
 
 find_project() {
   local sibling
@@ -21,8 +22,20 @@ find_project() {
     fi
   fi
 
+  if [ -f "$LEGACY_POINTER" ]; then
+    local stored
+    stored=$(cat "$LEGACY_POINTER" 2>/dev/null)
+    if [ -n "$stored" ] && [ -f "$stored/scripts/launch.sh" ]; then
+      echo "$stored"
+      return 0
+    fi
+  fi
+
   local candidate
   for candidate in \
+    "$HOME/kyProjects" \
+    "$HOME/Coding/TOOLS/kyProjects" \
+    "$HOME/Coding/kyProjects" \
     "$HOME/cursor-launcher" \
     "$HOME/Coding/TOOLS/cursor-launcher" \
     "$HOME/Coding/cursor-launcher"; do
@@ -38,9 +51,9 @@ find_project() {
 PROJECT_DIR="$(find_project)" || true
 
 if [ -z "$PROJECT_DIR" ] || [ ! -f "$PROJECT_DIR/scripts/launch.sh" ]; then
-  osascript -e 'display dialog "Could not find the cursor-launcher project.
+  osascript -e 'display dialog "Could not find the kyProjects project.
 
-Put the repo at ~/cursor-launcher, or keep CursorLauncher.app inside the project folder and launch it once from there." with title "Cursor Launcher" buttons {"OK"} default button "OK" with icon stop'
+Put the repo at ~/kyProjects (or ~/cursor-launcher), or keep kyProjects.app inside the project folder and launch it once from there." with title "kyProjects" buttons {"OK"} default button "OK" with icon stop'
   exit 1
 fi
 

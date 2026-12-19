@@ -1,4 +1,8 @@
-# Project Launcher (Antigravity IDE & Cursor)
+# kyProjects
+
+<p align="center">
+  <img src="screenshot.png" alt="kyProjects" width="720" />
+</p>
 
 A local dashboard for coding projects. It scans `~/Coding` and `~`, shows each
 folder as a card, and lets you **open it in Antigravity IDE or Cursor and launch
@@ -11,7 +15,7 @@ Runs on **http://localhost:8847**. First run or a second machine: **[QUICKSTART.
 python3 server.py          # regenerates the dashboard and opens the browser
 ```
 
-Or double-click **CursorLauncher.app**. Stop with **⏹ Stop server** in the header,
+Or double-click **kyProjects.app**. Stop with **⏹ Stop server** in the header,
 or `lsof -ti :8847 | xargs kill`.
 
 ---
@@ -45,7 +49,7 @@ or `lsof -ti :8847 | xargs kill`.
   Remote, Last commit, Modified, Status, Port, **Cat**, **Shot**, Actions.
 
 Deep links: `#grid`, `#feed`, `#table`. Public GitHub repos only — the
-**[Project library](https://kylemath.github.io/cursor-launcher/)**.
+**[kyProjects public library](https://kylemath.github.io/kyProjects/)**.
 Private repos stay on the local dashboard.
 
 ## How projects are organized
@@ -158,11 +162,11 @@ launcher adds an optional `server` block:
   (git-ignored: private names, local paths, embedded shots). `--public` writes
   a sanitized `dashboard_public.html` (public GitHub repos only, no local paths).
   GitHub Actions deploys that file to
-  [kylemath.github.io/cursor-launcher](https://kylemath.github.io/cursor-launcher/).
+  [kylemath.github.io/kyProjects](https://kylemath.github.io/kyProjects/).
 - `github_repos.py` — `gh repo list` cache (`github_cache.json`, git-ignored).
 - `server_launcher.py` — resolves and runs each project's dev server.
 - `extension/` — Cursor / VS Code companion: status-bar **▶ Run :PORT**.
-- `CursorLauncher.app` — Dock launcher (regenerate + server + browser).
+- `kyProjects.app` — Dock launcher (regenerate + server + browser).
 - `sorter.html` — drag-and-drop repo groups. Saves to `repo_groups.local.json`.
 - `repos.json` / `repo_groups.json` — **public-only** lists, safe to commit.
   Full lists (including private names) live in gitignored `*.local.json`.

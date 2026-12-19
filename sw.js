@@ -1,4 +1,4 @@
-const CACHE = "cursor-launcher-v1";
+const CACHE = "kyprojects-v1";
 const PRECACHE = [
   "manifest.webmanifest",
   "icon-192.png",
