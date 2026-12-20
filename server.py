@@ -645,6 +645,40 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
                         pass
                 self.send_json_response(500, {"status": "error", "message": str(e)})
             return
+        if parsed.path == '/ignore-folder':
+            try:
+                length = int(self.headers.get('Content-Length', 0))
+                body = self.rfile.read(length) if length else b'{}'
+                payload = json.loads(body.decode('utf-8'))
+            except Exception as e:
+                self.send_json_response(400, {"status": "error", "message": f"Bad JSON: {e}"})
+                return
+            raw_path = (payload.get('path') or '').strip()
+            folder = (payload.get('folder') or '').strip()
+            if not folder and raw_path:
+                folder = os.path.basename(raw_path.rstrip('/'))
+            if not folder or '/' in folder or '\\' in folder or folder in ('.', '..'):
+                self.send_json_response(400, {"status": "error", "message": "Invalid folder name"})
+                return
+            try:
+                ignore_file = os.path.join(DASHBOARD_DIR, '.ignoreFolders')
+                existing = ''
+                if os.path.exists(ignore_file):
+                    with open(ignore_file, 'r', encoding='utf-8') as f:
+                        existing = f.read()
+                lines = [ln.strip().rstrip('/') for ln in existing.splitlines() if ln.strip() and not ln.strip().startswith('#')]
+                added = False
+                if folder not in lines:
+                    prefix = '' if (not existing or existing.endswith('\n')) else '\n'
+                    with open(ignore_file, 'a', encoding='utf-8') as f:
+                        f.write(prefix + folder + '\n')
+                    added = True
+                threading.Thread(target=self.regenerate_dashboard, daemon=True).start()
+                self.send_json_response(200, {"status": "ok", "folder": folder, "added": added})
+            except Exception as e:
+                self.send_json_response(500, {"status": "error", "message": str(e)})
+            return
+
         if parsed.path == '/git-ignore-file':
             try:
                 length = int(self.headers.get('Content-Length', 0))
@@ -1159,7 +1193,7 @@ class CursorLauncherHandler(http.server.SimpleHTTPRequestHandler):
                     '/screenshot-file', '/save-catalogue', '/save-repo-groups', '/shutdown',
                     '/autogen-catalogue', '/clone-repo', '/new-project',
                     '/publish-preview', '/publish-repo',
-                    '/git-status', '/git-commit-push', '/git-ignore-file', '/generate-image-screenshot',
+                    '/git-status', '/git-commit-push', '/git-ignore-file', '/ignore-folder', '/generate-image-screenshot',
                     '/refresh-github', '/regenerate-dashboard')):
                 return  # Don't log API calls
             # Only log actual page requests

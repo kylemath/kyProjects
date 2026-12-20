@@ -5,6 +5,7 @@ Scans the entire CODING folder and creates an HTML page
 with clickable cards that open projects in Cursor.
 """
 
+import fnmatch
 import json
 import os
 import re
@@ -46,6 +47,7 @@ GROUPS_FILE = Path(__file__).parent / "repo_groups.json"
 GROUPS_LOCAL_FILE = Path(__file__).parent / "repo_groups.local.json"
 REPOS_FILE = Path(__file__).parent / "repos.json"
 REPOS_LOCAL_FILE = Path(__file__).parent / "repos.local.json"
+IGNORE_FOLDERS_FILE = Path(__file__).parent / ".ignoreFolders"
 
 # Main categories (subdirectories to scan recursively)
 MAIN_CATEGORIES = ["RESEARCH", "TEACHING", "TOOLS", "PUZZLES", "HARDWARE"]
@@ -108,6 +110,30 @@ COMMON_OSX_FOLDERS = {
     'OneDrive', 'Google Drive', 'GoogleDrive', 'Creative Cloud Files',
     'Sites', 'iCloud Drive', 'Parallels', 'VirtualBox VMs',
 }
+
+
+def load_ignore_patterns() -> List[str]:
+    """Load folder ignore patterns from .ignoreFolders (repo root and ~), .gitignore-style."""
+    patterns: List[str] = []
+    for path in (IGNORE_FOLDERS_FILE, Path.home() / ".ignoreFolders"):
+        if not path.is_file():
+            continue
+        try:
+            for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                line = line.rstrip("/")
+                if line:
+                    patterns.append(line)
+        except OSError:
+            pass
+    return patterns
+
+
+def is_ignored_folder(name: str, patterns: List[str]) -> bool:
+    """Return True if folder name matches any pattern from .ignoreFolders."""
+    return any(fnmatch.fnmatch(name, pat) for pat in patterns)
 
 
 def _read_json_file(path: Path) -> Optional[Dict]:
@@ -679,6 +705,7 @@ def scan_home_folders(pinned_paths: List[str], cursor_recent: List[str],
                       seen_paths: Set[str]) -> List[Dict]:
     """Scan ~ for top-level directories, returning them as project entries."""
     home = Path.home()
+    ignore_patterns = load_ignore_patterns()
     folders = []
     try:
         for item in sorted(home.iterdir()):
@@ -686,6 +713,8 @@ def scan_home_folders(pinned_paths: List[str], cursor_recent: List[str],
                 continue
             # Never include standard macOS / cloud system folders in any view.
             if item.name in COMMON_OSX_FOLDERS:
+                continue
+            if is_ignored_folder(item.name, ignore_patterns):
                 continue
             before = len(folders)
             _append_scanned(folders, item, "HOME", pinned_paths, cursor_recent, seen_paths)
@@ -3836,6 +3865,14 @@ def generate_html(projects: List[Dict]) -> str:
                     </div>
                     <div class="modal-hint">Auto-fill suggests values from the folder; review, then Save. "Auto-generate everything" below also captures a screenshot.</div>
                 </div>
+
+                <div class="modal-section" style="border-top:1px solid rgba(255,255,255,0.08); padding-top:12px;">
+                    <h3>Hide from Dashboard</h3>
+                    <div class="quick-actions">
+                        <button class="qbtn" id="mgIgnoreBtn" type="button" onclick="mgIgnoreFolderClick()" style="border-color:rgba(248,113,113,0.35); color:#fca5a5;">🙈 Ignore &amp; hide folder</button>
+                        <span class="modal-hint" id="mgIgnoreHint">Adds folder to <code>.ignoreFolders</code> (2-step confirm)</span>
+                    </div>
+                </div>
             </div>
         </div>
     </div>
@@ -4189,6 +4226,75 @@ def generate_html(projects: List[Dict]) -> str:
         function setVal(id, v) {{ const e = document.getElementById(id); if (e) e.value = v; }}
         function closeManage() {{ document.getElementById('manageModal').classList.remove('open'); }}
         
+        let mgIgnoreArmed = false;
+        let mgIgnoreTimer = null;
+
+        function mgResetIgnoreBtn() {{
+            mgIgnoreArmed = false;
+            if (mgIgnoreTimer) {{ clearTimeout(mgIgnoreTimer); mgIgnoreTimer = null; }}
+            const btn = document.getElementById('mgIgnoreBtn');
+            const hint = document.getElementById('mgIgnoreHint');
+            if (btn) {{
+                btn.textContent = '🙈 Ignore & hide folder';
+                btn.style.background = '';
+                btn.style.borderColor = 'rgba(248,113,113,0.35)';
+                btn.style.color = '#fca5a5';
+            }}
+            if (hint) hint.innerHTML = 'Adds folder to <code>.ignoreFolders</code> (2-step confirm)';
+        }}
+
+        function mgIgnoreFolderClick() {{
+            if (!mgPath) return;
+            const folder = mgPath.split('/').pop();
+            const btn = document.getElementById('mgIgnoreBtn');
+            const hint = document.getElementById('mgIgnoreHint');
+            if (!mgIgnoreArmed) {{
+                mgIgnoreArmed = true;
+                if (btn) {{
+                    btn.textContent = '⚠ Confirm: hide "' + folder + '"';
+                    btn.style.background = 'rgba(239,68,68,0.22)';
+                    btn.style.borderColor = '#ef4444';
+                    btn.style.color = '#fecaca';
+                }}
+                if (hint) hint.textContent = 'Click again within 4s to confirm';
+                mgIgnoreTimer = setTimeout(mgResetIgnoreBtn, 4000);
+                return;
+            }}
+            const targetPath = mgPath;
+            mgResetIgnoreBtn();
+            if (!isLocalServer) {{
+                if (hint) hint.textContent = 'Requires local server';
+                return;
+            }}
+            fetch('/ignore-folder', {{
+                method: 'POST',
+                headers: {{ 'Content-Type': 'application/json' }},
+                body: JSON.stringify({{ path: targetPath }})
+            }}).then(r => r.json()).then(res => {{
+                if (res.status === 'ok') {{
+                    // Hide matching cards and table rows immediately in the DOM
+                    document.querySelectorAll('[data-path]').forEach(el => {{
+                        if (el.getAttribute('data-path') === targetPath) el.style.display = 'none';
+                    }});
+                    document.querySelectorAll('.project-card, .data-table tbody tr').forEach(el => {{
+                        const attr = el.getAttribute('onclick') || '';
+                        const btnHtml = el.innerHTML || '';
+                        if (attr.includes(targetPath) || btnHtml.includes("openManage('" + targetPath + "'")) {{
+                            el.style.display = 'none';
+                        }}
+                    }});
+                    closeManage();
+                    if (typeof showToast === 'function') {{
+                        showToast('Ignored "' + res.folder + '" (added to .ignoreFolders)');
+                    }}
+                }} else {{
+                    if (hint) hint.textContent = res.message || 'Failed to ignore folder';
+                }}
+            }}).catch(err => {{
+                if (hint) hint.textContent = 'Error: ' + err;
+            }});
+        }}
+
         function openManage(path, event) {{
             if (event) {{ event.preventDefault(); event.stopPropagation(); }}
             mgPath = path;
@@ -4200,6 +4306,7 @@ def generate_html(projects: List[Dict]) -> str:
             if (pp) pp.style.display = 'none';
             if (pb) pb.value = '';
             document.getElementById('mgSaveHint').textContent = '';
+            mgResetIgnoreBtn();
             document.getElementById('mgMdList').innerHTML = '';
             document.getElementById('mgRunBtn').style.display = 'none';
             if (isLocalServer) {{

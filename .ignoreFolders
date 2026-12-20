@@ -1,0 +1,4 @@
+# Folders to ignore when scanning ~ (and ~/Coding) for projects.
+# One folder name or glob pattern per line (like .gitignore).
+# Blank lines and lines starting with # are ignored.
+mne_data
